@@ -78,6 +78,34 @@
     name: "{{ p3_paquetes_retirar }}"
     state: absent
 
+# El paquete firewalld queda habilitado al instalarse: si la máquina se reinicia antes
+# de configurarlo, arranca con la zona por defecto (solo puerto 22) y bloquea el SSH
+# en el puerto de la guía. Por eso el firewall se configura ANTES de actualizar y reiniciar.
+- name: firewalld registra los paquetes rechazados (evidencia)
+  ansible.builtin.lineinfile:
+    path: /etc/firewalld/firewalld.conf
+    regexp: '^LogDenied='
+    line: LogDenied=unicast
+  notify: Recargar firewalld
+
+- name: Zona public con solo los puertos de la política de acceso (cap. 03)
+  ansible.builtin.template:
+    src: zona_public.xml.j2
+    dest: /etc/firewalld/zones/public.xml
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Recargar firewalld
+
+- name: firewalld activo
+  ansible.builtin.systemd_service:
+    name: firewalld
+    enabled: true
+    state: started
+
+- name: Aplicar reglas de firewall ahora
+  ansible.builtin.meta: flush_handlers
+
 - name: Actualizar el sistema
   ansible.builtin.dnf:
     name: "*"
@@ -224,28 +252,3 @@
     masked: true
   loop: "{{ p3_unidades_innecesarias }}"
   when: p3_unidades.stdout is search('(?m)^' ~ (item | regex_escape) ~ '\s')
-
-- name: firewalld registra los paquetes rechazados (evidencia)
-  ansible.builtin.lineinfile:
-    path: /etc/firewalld/firewalld.conf
-    regexp: '^LogDenied='
-    line: LogDenied=unicast
-  notify: Recargar firewalld
-
-- name: Zona public con solo los puertos de la política de acceso (cap. 03)
-  ansible.builtin.template:
-    src: zona_public.xml.j2
-    dest: /etc/firewalld/zones/public.xml
-    owner: root
-    group: root
-    mode: "0644"
-  notify: Recargar firewalld
-
-- name: firewalld activo
-  ansible.builtin.systemd_service:
-    name: firewalld
-    enabled: true
-    state: started
-
-- name: Aplicar reglas de firewall ahora
-  ansible.builtin.meta: flush_handlers
