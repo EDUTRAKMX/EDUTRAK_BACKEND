@@ -16,7 +16,7 @@ API REST en Go (monolito modular, arquitectura hexagonal) para seguimiento acad�
 | Justifications (solicitud con evidencias privadas, revisión Tutor → Profesor, JUSTIFIED atómico en Attendance, consultas) | Implementado (`/api/justifications/*`) |
 | Tutoring (alumnos del tutor, resumen académico, seguimientos append-only, historial) | Implementado (`/api/tutoring/*`); sin pendientes/estados (el esquema no los tiene) |
 | Plataforma (CORS por orígenes, cabeceras de seguridad, 404/405 en JSON, health/ready, Dockerfile, compose, CI) | Implementado; el CI **no** se ha ejecutado en GitHub |
-| OpenAPI (`api/openapi.yaml`, 74 operaciones) y guía de integración con el frontend | Implementado y validado por pruebas de contrato |
+| OpenAPI (`api/openapi.yaml`, 76 operaciones) y guía de integración con el frontend | Implementado y validado por pruebas de contrato |
 | Datos de demostración (`go run ./cmd/seed demo`) | Implementado (solo ficticios; se niega en producción) |
 | Analytics (indicadores por alumno/grupo, resumen del director, alertas explicables con recálculo idempotente) | Implementado (`/api/analytics/*`); sin predicción ni puntaje de riesgo |
 
@@ -93,7 +93,7 @@ Cada prueba de integración usa un esquema aislado. Recorridos entre módulos: `
 - JWT HS256 con algoritmo fijado y expiración obligatoria; el rol se lee de BD en cada petición; SQL siempre parametrizado; los ids de ruta no UUID dan 404; ADMIN no obtiene expedientes académicos.
 
 ## OpenAPI
-`api/openapi.yaml` (OpenAPI 3.0.3) documenta las 74 operaciones públicas (rutas, rol requerido, parámetros, cuerpos, `multipart/form-data` de evidencias, errores, ejemplos) y el esquema Bearer. Se valida sola en cada `go test` (ver Pruebas); para verlo en un visor: `npx @redocly/cli preview-docs api/openapi.yaml` (opcional, no es dependencia del proyecto). No hay endpoint que lo sirva. La guía de consumo desde el frontend está en [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md).
+`api/openapi.yaml` (OpenAPI 3.0.3) documenta las 76 operaciones públicas (rutas, rol requerido, parámetros, cuerpos, `multipart/form-data` de evidencias, errores, ejemplos) y el esquema Bearer. Se valida sola en cada `go test` (ver Pruebas); para verlo en un visor: `npx @redocly/cli preview-docs api/openapi.yaml` (opcional, no es dependencia del proyecto). No hay endpoint que lo sirva. La guía de consumo desde el frontend está en [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md).
 
 ## Operación
 - **Iniciar:** `go run ./cmd/api` o `docker compose --profile app up -d`. **Detener:** `Ctrl+C`/SIGTERM (cierre ordenado) o `docker compose --profile app down` (sin `-v`, conserva datos).
@@ -114,6 +114,7 @@ Salud: `GET /healthz`, `GET /readyz`.
 | POST | `/api/auth/logout` | autenticado |
 | GET | `/api/auth/me` | autenticado |
 | PATCH | `/api/auth/password` | autenticado (requiere contraseña actual) |
+| GET | `/api/users[?role=&status=&q=&limit=&offset=]` | DIRECTOR (directorio académico paginado: docentes, tutores y alumnos; sin correo ni datos de seguridad) |
 | POST | `/api/admin/users` | ADMIN |
 | PUT | `/api/admin/users/{id}/password` | ADMIN (contraseña temporal; revoca sesiones y fuerza cambio) |
 
@@ -127,6 +128,7 @@ Todas las rutas exigen `Authorization: Bearer <access_token>` (401 si falta o es
 | GET | `/subjects`, `/subjects/{id}`, `/subjects/{id}/units` | cualquier usuario autenticado |
 | POST | `/subjects`, `/subjects/{id}/units` | DIRECTOR |
 | GET | `/terms`, `/terms/{id}` | DIRECTOR |
+| GET | `/terms/relevant[?status=]` | DIRECTOR: todos · TEACHER/TUTOR/STUDENT: solo los periodos de sus propios grupos (solo lectura; sin relaciones = lista vacía; varios periodos activos posibles) |
 | POST | `/terms`, `/terms/{id}/activate`, `/terms/{id}/close` | DIRECTOR |
 | GET | `/groups[?academic_term_id=]` | DIRECTOR: todos · TEACHER: donde tiene asignación · TUTOR: donde es tutor · STUDENT: donde está inscrito (activo) |
 | POST | `/groups` | DIRECTOR |

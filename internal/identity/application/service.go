@@ -17,6 +17,7 @@ import (
 
 type Deps struct {
 	Users      ports.UserRepository
+	Directory  ports.UserDirectory
 	Sessions   ports.SessionRepository
 	Hasher     ports.PasswordHasher
 	Tokens     ports.TokenService
@@ -45,6 +46,9 @@ type Service struct {
 func NewService(d Deps) (*Service, error) {
 	if d.Limiter == nil {
 		return nil, errors.New("identity: login limiter is required")
+	}
+	if d.Directory == nil {
+		return nil, errors.New("identity: user directory is required")
 	}
 	if d.ReuseGrace == 0 {
 		d.ReuseGrace = DefaultReuseGrace
@@ -444,4 +448,18 @@ func dedupeRoles(in []domain.Role) []domain.Role {
 		}
 	}
 	return out
+}
+
+// ListDirectory returns the academic directory (teachers, tutors, students) for the DIRECTOR's
+// assignment and enrollment screens. DIRECTOR only: ADMIN manages accounts but does not browse people,
+// and no other role gets a directory. The filter is validated here, so the adapter only runs queries.
+func (s *Service) ListDirectory(ctx context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	if err := p.RequireAnyRole(domain.RoleDirector); err != nil {
+		return nil, 0, err
+	}
+	f, err := f.Normalize()
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.Directory.ListDirectory(ctx, f)
 }

@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"sort"
 	"testing"
 	"time"
 
@@ -111,6 +112,41 @@ func (f fCatalog) InCurriculum(_ context.Context, c, s uuid.UUID, l int16) (bool
 
 func (f fTerms) Create(_ context.Context, t *domain.Term) error { f.terms[t.ID] = t; return nil }
 func (f fTerms) List(context.Context) ([]domain.Term, error)    { return nil, nil }
+
+// ListForScope emulates the SQL: Scope.All sees every term; otherwise only terms with a group the user
+// teaches in, tutors, or is actively enrolled in (each term once), newest first by name for stability.
+func (f fTerms) ListForScope(_ context.Context, s ports.Scope, status *domain.TermStatus) ([]domain.Term, error) {
+	f.lastScope = s
+	related := map[uuid.UUID]bool{}
+	for _, g := range f.groups {
+		switch {
+		case s.Tutor && g.TutorID != nil && *g.TutorID == s.UserID:
+			related[g.TermID] = true
+		case s.Teacher:
+			for _, a := range f.assignments {
+				if a.GroupID == g.ID && a.TeacherID == s.UserID {
+					related[g.TermID] = true
+				}
+			}
+		}
+		if s.Student {
+			for _, e := range f.enrollments {
+				if e.GroupID == g.ID && e.StudentID == s.UserID && e.Status == domain.EnrollmentActive {
+					related[g.TermID] = true
+				}
+			}
+		}
+	}
+	out := []domain.Term{}
+	for id, t := range f.terms {
+		if (s.All || related[id]) && (status == nil || t.Status == *status) {
+			out = append(out, *t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
 func (f fTerms) Get(_ context.Context, id uuid.UUID) (*domain.Term, error) {
 	if t, ok := f.terms[id]; ok {
 		c := *t // callers get a copy, like a database row

@@ -87,6 +87,72 @@ func (r *UserRepository) UpdatePassword(ctx context.Context, id uuid.UUID, hash 
 	return nil
 }
 
+// likePattern turns free text into a "contains" pattern, escaping the LIKE wildcards so that a
+// search for "100%" or "a_b" matches literally.
+func likePattern(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(q) + "%"
+}
+
+// ListDirectory implements ports.UserDirectory. A person qualifies when they hold at least one academic
+// role (EXISTS, so a user with several roles appears once); the roles returned are only the academic ones.
+// Everything user-controlled is a bound parameter. Ordering ends in the unique institutional number, so
+// pages are stable. Two statements (the page and the total), no per-row queries.
+func (r *UserRepository) ListDirectory(ctx context.Context, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	academic := make([]string, len(domain.DirectoryRoles))
+	for i, role := range domain.DirectoryRoles {
+		academic[i] = string(role)
+	}
+	wanted := academic
+	if f.Role != nil {
+		wanted = []string{string(*f.Role)}
+	}
+	pattern := ""
+	if f.Query != "" {
+		pattern = likePattern(f.Query)
+	}
+	const where = `
+		WHERE EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id AND r.code = ANY($1))
+		  AND ($2 = 'all' OR u.is_active = ($2 = 'active'))
+		  AND ($3 = '' OR u.institutional_number LIKE $3
+		       OR (u.first_name || ' ' || u.last_name) ILIKE $3
+		       OR (u.last_name || ' ' || u.first_name) ILIKE $3)`
+
+	q := r.db.Q(ctx)
+	var total int
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM users u`+where, wanted, string(f.Status), pattern).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count directory: %w", err)
+	}
+	rows, err := q.Query(ctx, `
+		SELECT u.id, u.institutional_number, u.first_name, u.last_name, u.is_active,
+		       COALESCE((SELECT array_agg(r.code ORDER BY r.id) FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+		                  WHERE ur.user_id = u.id AND r.code = ANY($4)), '{}')
+		  FROM users u`+where+`
+		 ORDER BY u.last_name, u.first_name, u.institutional_number
+		 LIMIT $5 OFFSET $6`, wanted, string(f.Status), pattern, academic, f.Limit, f.Offset)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list directory: %w", err)
+	}
+	defer rows.Close()
+	out := []domain.DirectoryEntry{}
+	for rows.Next() {
+		var e domain.DirectoryEntry
+		var roles []string
+		if err := rows.Scan(&e.ID, &e.InstitutionalNumber, &e.FirstName, &e.LastName, &e.IsActive, &roles); err != nil {
+			return nil, 0, fmt.Errorf("scan directory: %w", err)
+		}
+		e.Roles = make([]domain.Role, len(roles))
+		for i, code := range roles {
+			e.Roles[i] = domain.Role(code)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
 type SessionRepository struct{ db *database.DB }
 
 func NewSessionRepository(db *database.DB) *SessionRepository { return &SessionRepository{db: db} }

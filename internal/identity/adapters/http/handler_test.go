@@ -21,6 +21,8 @@ type stubService struct {
 	principals map[string]domain.Principal
 	called     []string
 	loginErr   error
+	directory  []domain.DirectoryEntry
+	lastFilter domain.DirectoryFilter
 }
 
 func (s *stubService) Authenticate(_ context.Context, tok string) (domain.Principal, error) {
@@ -54,6 +56,19 @@ func (s *stubService) ResetPassword(context.Context, domain.Principal, uuid.UUID
 func (s *stubService) CreateUser(context.Context, domain.Principal, application.CreateUserInput) (*domain.User, error) {
 	s.called = append(s.called, "create_user")
 	return &domain.User{ID: uuid.New()}, nil
+}
+
+func (s *stubService) ListDirectory(_ context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	s.called = append(s.called, "list_directory")
+	if err := p.RequireAnyRole(domain.RoleDirector); err != nil {
+		return nil, 0, err
+	}
+	f, err := f.Normalize() // the real use case validates here; the stub keeps that observable
+	if err != nil {
+		return nil, 0, err
+	}
+	s.lastFilter = f
+	return s.directory, len(s.directory), nil
 }
 
 func newServer(svc *stubService) http.Handler {

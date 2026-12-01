@@ -19,6 +19,13 @@ type UserRepository interface {
 	UpdatePassword(ctx context.Context, id uuid.UUID, hash string, mustChange bool) error
 }
 
+// UserDirectory is the read-only academic directory (teachers, tutors and students) used by the DIRECTOR.
+// It returns the requested page and the total number of matching people, ordered deterministically
+// (last name, first name, institutional number). The filter is already normalized by the use case.
+type UserDirectory interface {
+	ListDirectory(ctx context.Context, f domain.DirectoryFilter) (entries []domain.DirectoryEntry, total int, err error)
+}
+
 // SessionRepository returns domain.ErrUnauthenticated when a session is not found.
 type SessionRepository interface {
 	Create(ctx context.Context, s *domain.Session) error

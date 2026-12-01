@@ -36,7 +36,7 @@ Todos: `{"error":{"code","message","request_id"}}`. Haz la lógica con `code` (e
 | 500 | error interno; mostrar el `request_id` |
 
 ## 4. Convenciones de datos
-- **Listas:** `{"data":[...]}`. Solo seguimientos de Tutoring y alertas de Analytics están paginados (`limit` 1–200, `offset`; la respuesta trae `total`, `limit`, `offset`). El resto devuelve todo lo visible para el rol.
+- **Listas:** `{"data":[...]}`. Solo los seguimientos de Tutoring, las alertas de Analytics y el directorio académico (`GET /api/users`) están paginados (`limit` 1–200, `offset`; la respuesta trae `total`, `limit`, `offset`). El resto devuelve todo lo visible para el rol.
 - **Fechas:** `YYYY-MM-DD` (día en la zona de la institución, `America/Mexico_City` por defecto); instantes en RFC 3339 **UTC** (`2026-02-02T14:00:00Z`): conviértelos a hora local para mostrarlos. `session_date` ya es la fecha local de la clase. No mandes horas del cliente: el servidor usa la suya (puntualidad, vigencia del QR).
 - **Calificaciones:** números con a lo sumo dos decimales (0–100) enviados y recibidos como número JSON (`89.99`). Para mostrar usa `toFixed(2)`. **No calcules promedios** (no hay política institucional). `category` (NA/SA/DE/AU) viene del backend; no la recalcules.
 - **`null` significa "no hay dato", no cero:** `grade: null` = unidad sin capturar; `attendance_pct: null` = sin registros que cuenten; `lates_per_absence: null` = sin sesiones. Pinta un guion, nunca `0`.
@@ -61,6 +61,16 @@ Profesor: tabla `GET /api/teaching-assignments/{id}/grades` (celda por unidad, `
 3. **Descarga de evidencia:** `GET /api/justifications/{id}/evidence/{evidenceId}` exige el `Authorization`, así que **un `<a href>` o `<img src>` no funciona**. Usa `fetch` con el token, toma el `blob()` y ábrelo con `URL.createObjectURL` (o fuerza descarga con el nombre de `original_filename`).
 4. Una aprobación final puede responder 409 `absence_not_eligible` si el profesor ya corrigió la asistencia: refresca la solicitud y la ausencia.
 
+### Contexto académico (periodo del encabezado)
+`GET /api/academic/terms` es **solo DIRECTOR**: no lo uses para mostrar el periodo en el encabezado de los demás roles (daría 403). Usa `GET /api/academic/terms/relevant[?status=active]`, disponible para cualquier rol académico y acotado por relación: el DIRECTOR recibe todos los periodos; un PROFESOR los de los grupos donde imparte; un TUTOR los de los grupos que tutora ahora; un ALUMNO los de sus inscripciones activas (con varios roles, la unión). Responde `{"data":[Term…]}`, más reciente primero; sin relaciones devuelve `{"data":[]}` (no es un error: pinta «Sin periodo asignado»).
+- **El backend permite varios periodos `active` a la vez y nunca elige uno por ti.** Regla propuesta para el cliente: si `data` (con `status=active`) trae un solo periodo, muéstralo; si trae varios, muestra el de `start_date` más reciente cuyo rango contenga hoy y, si ninguno lo contiene, el de `start_date` más reciente, **siempre ofreciendo ver el resto**; si no trae ninguno, muestra el vacío. Es una decisión de presentación, no una regla académica.
+- Es solo lectura: crear, activar, cerrar o leer un periodo por id siguen siendo operaciones del DIRECTOR.
+
+### Directorio académico (selectores del Director)
+`GET /api/users` (**solo DIRECTOR**) lista a las personas con rol `TEACHER`, `TUTOR` o `STUDENT` para elegir tutor, profesor o alumno. Parámetros opcionales: `role` (`TEACHER|TUTOR|STUDENT`), `status` (`active` por defecto, `inactive`, `all`), `q` (texto ≤ 100 caracteres sobre nombre o número institucional; `%` y `_` son literales), `limit` (1–200, 50 por defecto) y `offset`. Cada elemento trae únicamente `id`, `institutional_number`, `first_name`, `last_name`, `roles` (solo roles académicos) e `is_active`; nunca correo, credenciales ni datos de sesión. Orden estable: apellido, nombre, número institucional.
+- Para llenar un selector con pocos candidatos (p. ej. tutores) usa `role=TUTOR&limit=200` y pagina con `offset` mientras `offset + data.length < total`. Para alumnos, prefiere búsqueda (`q`) con paginación en lugar de descargar todo.
+- El DTO de grupo trae `tutor_id` pero **no** el nombre del tutor. Para mostrarlo, resuélvelo con este directorio (`status=all`, porque un tutor dado de baja sigue figurando en grupos antiguos) y guarda el resultado en un caché del cliente.
+
 ### Tutoría
 `GET /api/tutoring/students` (mis alumnos) → `GET /api/tutoring/students/{id}?group_id=` (resumen académico) → `POST /api/tutoring/follow-ups {student_id, group_id, note, followup_date?}`; historial `GET …/students/{id}/follow-ups`. Los seguimientos no se editan ni se borran. Pasa siempre `group_id` si el alumno tiene varios grupos/periodos.
 
@@ -75,8 +85,8 @@ Si el Director cambia el tutor de un grupo o el profesor de una asignación, el 
 
 ## 7. Incompatibilidades y límites conocidos
 - El token de evidencia/QR no puede ir en la URL (por diseño); ver descarga con `fetch`.
-- No hay endpoint de listado de sesiones de asistencia por fecha ni de usuarios; para el selector de alumno/profesor usa las listas de Academic de tu rol.
-- Los listados de Academic no están paginados (devuelven todo lo visible).
+- No hay endpoint de listado de sesiones de asistencia por fecha. Para los selectores del DIRECTOR (tutor, profesor, alumno) usa `GET /api/users`; para el profesor, los alumnos de una asignación salen de `GET /api/academic/teaching-assignments/{id}/students` (cada fila trae el `subject_enrollment_id` que piden asistencia manual y calificaciones).
+- Los listados de Academic no están paginados (devuelven todo lo visible); el directorio de personas (`GET /api/users`) sí.
 - `ADMIN` no ve datos académicos; su UI se limita a alta de usuarios y reseteo de contraseña.
 - El backend no envía notificaciones ni eventos en tiempo real: usa sondeo/recarga donde lo necesites (p. ej. el panel de asistencia del profesor).
 - La validación de red del check-in depende de la configuración `ALLOWED_NETWORKS` del despliegue; en desarrollo se desactiva con `ATTENDANCE_ALLOW_ANY_NETWORK=true`.

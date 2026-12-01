@@ -56,6 +56,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	route("POST "+base+"/subjects/{id}/units", h.createUnit)
 
 	route("GET "+base+"/terms", h.listTerms)
+	// Read-only terms in the caller's academic context (any academic role); the literal segment wins over {id}.
+	route("GET "+base+"/terms/relevant", h.listRelevantTerms)
 	route("POST "+base+"/terms", h.createTerm)
 	route("GET "+base+"/terms/{id}", h.getTerm)
 	route("POST "+base+"/terms/{id}/activate", h.activateTerm)
@@ -432,6 +434,16 @@ func (h *Handler) addCurriculum(w http.ResponseWriter, r *http.Request, p iddoma
 
 func (h *Handler) listTerms(w http.ResponseWriter, r *http.Request, p iddomain.Principal) {
 	items, err := h.svc.ListTerms(r.Context(), p)
+	list(w, r, items, err, toTerm)
+}
+
+func (h *Handler) listRelevantTerms(w http.ResponseWriter, r *http.Request, p iddomain.Principal) {
+	var status *domain.TermStatus
+	if v := r.URL.Query().Get("status"); v != "" {
+		s := domain.TermStatus(v)
+		status = &s
+	}
+	items, err := h.svc.ListRelevantTerms(r.Context(), p, status)
 	list(w, r, items, err, toTerm)
 }
 
