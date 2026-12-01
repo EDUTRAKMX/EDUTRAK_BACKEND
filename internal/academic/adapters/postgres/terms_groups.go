@@ -49,6 +49,39 @@ func (r *TermRepository) List(ctx context.Context) ([]domain.Term, error) {
 	return out, rows.Err()
 }
 
+// ListForScope applies the caller's relations in SQL ($1 user, $2 all, $3 teacher, $4 tutor, $5 student,
+// $6 optional status), with the same predicates as GroupRepository.List. EXISTS keeps each term once.
+func (r *TermRepository) ListForScope(ctx context.Context, s ports.Scope, status *domain.TermStatus) ([]domain.Term, error) {
+	var st *string
+	if status != nil {
+		v := string(*status)
+		st = &v
+	}
+	rows, err := r.db.Q(ctx).Query(ctx, `SELECT `+termColumns+` FROM academic_terms t
+		WHERE ($6::text IS NULL OR t.status = $6)
+		  AND ($2 OR EXISTS (
+		        SELECT 1 FROM groups g
+		         WHERE g.academic_term_id = t.id
+		           AND (($3 AND EXISTS (SELECT 1 FROM teaching_assignments ta WHERE ta.group_id = g.id AND ta.teacher_id = $1))
+		             OR ($4 AND g.tutor_id = $1)
+		             OR ($5 AND EXISTS (SELECT 1 FROM enrollments e WHERE e.group_id = g.id AND e.student_id = $1 AND e.status = 'ACTIVE')))))
+		ORDER BY t.start_date DESC, t.name`,
+		s.UserID, s.All, s.Teacher, s.Tutor, s.Student, st)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.Term{}
+	for rows.Next() {
+		t, err := scanTerm(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
 func (r *TermRepository) Get(ctx context.Context, id uuid.UUID) (*domain.Term, error) {
 	return scanTerm(r.db.Q(ctx).QueryRow(ctx, `SELECT `+termColumns+` FROM academic_terms WHERE id = $1`, id))
 }

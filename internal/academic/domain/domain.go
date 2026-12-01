@@ -46,6 +46,7 @@ var (
 	ErrScheduleOverlap       = conflict("schedule_overlap", "the schedule overlaps another one of the same teaching assignment")
 	ErrSubjectEnrollExists   = conflict("subject_enrollment_exists", "the student is already enrolled in this teaching assignment")
 	ErrTermClosed            = conflict("term_closed", "the academic term is closed")
+	ErrInvalidTermStatus     = validation("invalid_filter", "status must be draft, active or closed")
 	ErrInvalidTermTransition = conflict("invalid_term_transition", "the term cannot move to that status from its current one")
 	ErrCareerInactive        = conflict("career_inactive", "the career is not active")
 	ErrSubjectInactive       = conflict("subject_inactive", "the subject is not active")
@@ -185,6 +186,11 @@ func (t *Term) Transition(target TermStatus) (TermStatus, error) {
 		return TermClosed, nil
 	}
 	return "", ErrInvalidTermTransition
+}
+
+// ValidTermStatus reports whether s is one of the three term states.
+func ValidTermStatus(s TermStatus) bool {
+	return s == TermDraft || s == TermActive || s == TermClosed
 }
 
 // RequireOpen fails with ErrTermClosed once the term has been closed.

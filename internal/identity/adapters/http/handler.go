@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/edutrak/backend/internal/identity/application"
@@ -24,6 +25,7 @@ type Service interface {
 	ChangePassword(ctx context.Context, p domain.Principal, current, next string) error
 	ResetPassword(ctx context.Context, p domain.Principal, targetID uuid.UUID, temporary string) error
 	CreateUser(ctx context.Context, p domain.Principal, in application.CreateUserInput) (*domain.User, error)
+	ListDirectory(ctx context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error)
 }
 
 type Handler struct {
@@ -42,6 +44,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/auth/logout", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.logout)))
 	mux.Handle("GET /api/auth/me", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.me)))
 	mux.Handle("PATCH /api/auth/password", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.changePassword)))
+
+	// Academic directory (teachers, tutors, students): DIRECTOR only, decided by the use case.
+	mux.Handle("GET /api/users", Authenticate(h.svc, http.HandlerFunc(h.listDirectory)))
 
 	mux.Handle("POST /api/admin/users",
 		Authenticate(h.svc, RequireRoles(http.HandlerFunc(h.createUser), domain.RoleAdmin)))
@@ -207,4 +212,65 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request) {
 
 func domainError(code, msg string) *apperr.Error {
 	return apperr.New(apperr.KindForbidden, code, msg)
+}
+
+// directoryEntryDTO is deliberately narrower than userDTO: no e-mail, no must_change_password and only
+// the academic roles. It must never grow credential, session or security fields.
+type directoryEntryDTO struct {
+	ID                  uuid.UUID     `json:"id"`
+	InstitutionalNumber string        `json:"institutional_number"`
+	FirstName           string        `json:"first_name"`
+	LastName            string        `json:"last_name"`
+	Roles               []domain.Role `json:"roles"`
+	IsActive            bool          `json:"is_active"`
+}
+
+// directoryFilter reads and validates the query string. The service validates again: this layer only
+// turns text into typed values (and rejects an explicit limit=0, which must not mean "default").
+func directoryFilter(r *http.Request) (domain.DirectoryFilter, error) {
+	q := r.URL.Query()
+	f := domain.DirectoryFilter{Query: q.Get("q"), Status: domain.DirectoryStatus(q.Get("status"))}
+	if v := q.Get("role"); v != "" {
+		role := domain.Role(v)
+		f.Role = &role
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n == 0 {
+			return f, domain.ErrInvalidPaging
+		}
+		f.Limit = n
+	}
+	if v := q.Get("offset"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return f, domain.ErrInvalidPaging
+		}
+		f.Offset = n
+	}
+	return f, nil
+}
+
+func (h *Handler) listDirectory(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFrom(r.Context())
+	f, err := directoryFilter(r)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	entries, total, err := h.svc.ListDirectory(r.Context(), p, f)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	nf, _ := f.Normalize() // already validated by the service; only to echo the effective paging
+	out := make([]directoryEntryDTO, len(entries))
+	for i, e := range entries {
+		roles := e.Roles
+		if roles == nil {
+			roles = []domain.Role{}
+		}
+		out[i] = directoryEntryDTO{e.ID, e.InstitutionalNumber, e.FirstName, e.LastName, roles, e.IsActive}
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"data": out, "total": total, "limit": nf.Limit, "offset": nf.Offset})
 }

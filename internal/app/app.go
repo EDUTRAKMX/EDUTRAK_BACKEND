@@ -57,9 +57,11 @@ func NewIdentityService(db *database.DB, cfg config.Config) (*idapp.Service, err
 	limiter := idratelimit.New(clock,
 		idratelimit.Rule{MaxFailures: cfg.LoginMaxFailuresPerAccount, Window: cfg.LoginRateWindow},
 		idratelimit.Rule{MaxFailures: cfg.LoginMaxFailuresPerIP, Window: cfg.LoginRateWindow})
+	users := idpg.NewUserRepository(db)
 	return idapp.NewService(idapp.Deps{
 		Limiter:    limiter,
-		Users:      idpg.NewUserRepository(db),
+		Users:      users,
+		Directory:  users,
 		Sessions:   idpg.NewSessionRepository(db),
 		Hasher:     idsecurity.NewArgon2Hasher(idsecurity.DefaultArgon2Params),
 		Tokens:     tokens,

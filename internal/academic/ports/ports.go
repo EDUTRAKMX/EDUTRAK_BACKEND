@@ -52,6 +52,10 @@ type Terms interface {
 	Create(ctx context.Context, t *domain.Term) error // domain.ErrTermNameTaken
 	List(ctx context.Context) ([]domain.Term, error)
 	Get(ctx context.Context, id uuid.UUID) (*domain.Term, error) // domain.ErrTermNotFound
+	// ListForScope lists the terms the caller is related to: all of them for Scope.All, otherwise only the
+	// terms having a group the user teaches in, tutors, or is actively enrolled in. status, when not nil,
+	// keeps only terms in that state. Newest first, like List.
+	ListForScope(ctx context.Context, s Scope, status *domain.TermStatus) ([]domain.Term, error)
 	// GetForShare reads the term holding a row lock until the transaction ends,
 	// so a concurrent close cannot slip in between a check and a dependent write.
 	GetForShare(ctx context.Context, id uuid.UUID) (*domain.Term, error)

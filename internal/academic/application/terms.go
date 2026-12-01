@@ -88,3 +88,19 @@ func (s *Service) changeTermStatus(ctx context.Context, p iddomain.Principal, id
 	}
 	return out, nil
 }
+
+// ListRelevantTerms lists the academic terms in the caller's academic context, so every role can show
+// "the current period" without being able to browse (or change) the administrative list: the DIRECTOR sees
+// every term, a TEACHER the terms of the groups they teach in, a TUTOR those of the groups they tutor, a
+// STUDENT those of their active enrollments (a user with several roles gets the union). Accounts without
+// an academic role (ADMIN only) are refused; a user without relations gets an empty list. It never
+// chooses "the" active term: several can be active at once and picking one is the client's decision.
+func (s *Service) ListRelevantTerms(ctx context.Context, p iddomain.Principal, status *domain.TermStatus) ([]domain.Term, error) {
+	if err := requireAcademicRole(p); err != nil {
+		return nil, err
+	}
+	if status != nil && !domain.ValidTermStatus(*status) {
+		return nil, domain.ErrInvalidTermStatus
+	}
+	return s.Terms.ListForScope(ctx, scopeOf(p), status)
+}

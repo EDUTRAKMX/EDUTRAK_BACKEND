@@ -34,8 +34,9 @@ func newService(t *testing.T, db *database.DB, audit interface {
 	if err != nil {
 		t.Fatal(err)
 	}
+	users := idpg.NewUserRepository(db)
 	svc, err := application.NewService(application.Deps{
-		Users: idpg.NewUserRepository(db), Sessions: idpg.NewSessionRepository(db),
+		Users: users, Directory: users, Sessions: idpg.NewSessionRepository(db),
 		Hasher: security.NewArgon2Hasher(security.Argon2Params{MemoryKiB: 8, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}),
 		Tokens: tokens, Clock: realClock{}, Audit: audit, Tx: db, NewID: uuid.New, RefreshTTL: time.Hour,
 		Limiter: ratelimit.New(realClock{}, ratelimit.Rule{MaxFailures: 50, Window: time.Minute}, ratelimit.Rule{MaxFailures: 50, Window: time.Minute}),

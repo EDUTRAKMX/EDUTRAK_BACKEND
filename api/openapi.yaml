@@ -16,8 +16,8 @@ info:
       404 `not_found` and a wrong method 405 `method_not_allowed`, also as JSON.
     - JSON bodies reject unknown fields (400) and must be `application/json` (415 otherwise; a missing Content-Type is
       treated as JSON); the limit is 1 MiB (413).
-    - Lists answer `{"data":[...]}`; only Tutoring follow-ups and Analytics alerts are paginated
-      (`limit` 1-200, `offset` >= 0 and `total` in the answer).
+    - Lists answer `{"data":[...]}`; only Tutoring follow-ups, Analytics alerts and the academic directory
+      (`GET /api/users`) are paginated (`limit` 1-200, `offset` >= 0 and `total` in the answer).
     - Dates are `YYYY-MM-DD` (institution time zone, `INSTITUTION_TIMEZONE`, default `America/Mexico_City`);
       instants are RFC 3339 in UTC.
     - Grades are exact numbers with at most two decimals (0-100).
@@ -218,6 +218,55 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+  /api/users:
+    get:
+      tags: [Identity]
+      summary: Academic directory (teachers, tutors, students)
+      description: |
+        **DIRECTOR only** (ADMIN, TEACHER, TUTOR and STUDENT get 403): the people a director picks from when
+        assigning a tutor or a teacher or enrolling a student. Only accounts holding at least one of the
+        roles TEACHER, TUTOR or STUDENT are listed, each once; the `roles` returned are only those academic
+        roles (ADMIN or DIRECTOR membership is never disclosed). No e-mail, credentials, sessions or security
+        state are ever returned. Ordered by last name, first name and institutional number (the order follows
+        the database collation, but it is always deterministic), so paging is stable. `total` counts the
+        matches before paging; an offset past the end is an empty page, not an error.
+      parameters:
+        - name: role
+          in: query
+          description: Keep people holding this role (they may hold others too).
+          schema: {type: string, enum: [TEACHER, TUTOR, STUDENT]}
+        - name: status
+          in: query
+          description: Account state. Defaults to `active`; use `all` to resolve the name of a deactivated person.
+          schema: {type: string, enum: [active, inactive, all], default: active}
+        - name: q
+          in: query
+          description: Case-insensitive text matched against the name (first + last or last + first) or the institutional number. Up to 100 characters; `%` and `_` are literal.
+          schema: {type: string, maxLength: 100}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: A page of the directory
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, total, limit, offset]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/DirectoryEntry'}}
+                  total: {type: integer, minimum: 0}
+                  limit: {type: integer}
+                  offset: {type: integer}
+              example:
+                data:
+                  - {id: 00000000-0000-4000-8000-000000000031, institutional_number: '30000001', first_name: Docente, last_name: Ficticio, roles: [TEACHER], is_active: true}
+                total: 1
+                limit: 50
+                offset: 0
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '422': {$ref: '#/components/responses/Unprocessable'}
 
   # ------------------------------------------------------------------ Academic
@@ -445,6 +494,40 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+  /api/academic/terms/relevant:
+    get:
+      tags: [Academic]
+      summary: Terms in the caller's academic context (read-only)
+      description: |
+        **Any academic role** (DIRECTOR, TEACHER, TUTOR, STUDENT; an account that is only ADMIN gets 403).
+        The DIRECTOR gets every term. A TEACHER gets the terms of the groups they teach in, a TUTOR those of the
+        groups they tutor now, a STUDENT those of the groups where they are actively enrolled (a user with several
+        roles gets the union, each term once). A user with no relations gets `{"data":[]}`. It is meant for
+        showing the academic context (for example the term in the top bar); it grants nothing else: creating,
+        activating, closing or reading terms by id remain DIRECTOR operations.
+
+        The backend allows several terms to be `active` at once and never picks one for you: when more than one
+        comes back, the client decides what to show. Newest first (`start_date` descending, then name).
+      parameters:
+        - name: status
+          in: query
+          schema: {type: string, enum: [draft, active, closed]}
+      responses:
+        '200':
+          description: Terms
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/Term'}}
+              example:
+                data:
+                  - {id: 00000000-0000-4000-8000-000000000041, name: 2026-1, start_date: '2026-01-05', end_date: '2026-04-30', status: active}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '422': {$ref: '#/components/responses/Unprocessable'}
   /api/academic/terms/{id}:
     get:
@@ -1731,6 +1814,20 @@ components:
         last_name: {type: string}
         roles: {type: array, items: {$ref: '#/components/schemas/Role'}}
         must_change_password: {type: boolean}
+    DirectoryEntry:
+      description: A person of the academic directory. Deliberately narrower than `User`.
+      type: object
+      required: [id, institutional_number, first_name, last_name, roles, is_active]
+      properties:
+        id: {type: string, format: uuid}
+        institutional_number: {type: string}
+        first_name: {type: string}
+        last_name: {type: string}
+        roles:
+          type: array
+          description: Only the academic roles of the person (never ADMIN or DIRECTOR).
+          items: {type: string, enum: [TEACHER, TUTOR, STUDENT]}
+        is_active: {type: boolean}
     AuthResult:
       type: object
       properties:
