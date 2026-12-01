@@ -44,9 +44,10 @@ Obligatorias: `DATABASE_URL`, `JWT_SECRET` (≥ 32 bytes). Todo lo demás tiene 
 
 | Grupo | Variables |
 |---|---|
-| Servidor | `APP_ENV` (`development`\|`production`), `HTTP_PORT` (8080), `LOG_LEVEL` |
+| Servidor | `APP_ENV` (exactamente `development` o `production`; otro valor impide arrancar, vacío = `development`), `HTTP_PORT` (8080), `LOG_LEVEL` |
 | CORS | `CORS_ALLOWED_ORIGINS`: orígenes exactos separados por coma (`https://app.universidad.edu`); vacío = sin cabeceras CORS; `*` se rechaza; en producción solo `https` (salvo `localhost`) |
-| Sesiones | `ACCESS_TOKEN_TTL` (15m), `REFRESH_TOKEN_TTL` (168h), `LOGIN_MAX_FAILURES_PER_ACCOUNT` (5), `LOGIN_MAX_FAILURES_PER_IP` (150), `LOGIN_RATE_WINDOW` (15m) |
+| Autenticación web | `AUTH_ALLOWED_ORIGINS` (lista CSRF de login/refresh/logout; **obligatoria en producción y solo `https`**; en desarrollo por defecto `http://localhost:4200`), `SESSION_ABSOLUTE_TTL` (720h = 30 días: valor por defecto **y máximo**; admite valores menores, nunca por debajo de `REFRESH_TOKEN_TTL`), `AUTH_COOKIE_INSECURE_DEV` (solo `APP_ENV=development`: cookie sin `Secure` para http local; se rechaza en cualquier otro entorno) |
+| Sesiones | `ACCESS_TOKEN_TTL` (15m), `REFRESH_TOKEN_TTL` (168h, ventana de inactividad), `LOGIN_MAX_FAILURES_PER_ACCOUNT` (5), `LOGIN_MAX_FAILURES_PER_IP` (150), `LOGIN_RATE_WINDOW` (15m) |
 | Asistencia | `QR_TOKEN_TTL` (30s, 5s–5m), `ALLOWED_NETWORKS`, `TRUSTED_PROXIES`, `ATTENDANCE_ALLOW_ANY_NETWORK` (solo dev), `ATTENDANCE_LATE_AFTER_MINUTES` (15), `ATTENDANCE_LATES_PER_ABSENCE` (3), `INSTITUTION_TIMEZONE` (`America/Mexico_City`) |
 | Justificantes | `STORAGE_DIR`, `MAX_EVIDENCE_MB` (≤ 10), `JUSTIFICATION_EVIDENCE_REQUIRED` |
 | Analytics | `ANALYTICS_ABSENCES_THRESHOLD` (3), `ANALYTICS_TREND_WINDOW` (5), `ANALYTICS_TREND_DROP_POINTS` (20): **propuestas técnicas del MVP**, no reglas institucionales |
@@ -86,7 +87,7 @@ Cada prueba de integración usa un esquema aislado. Recorridos entre módulos: `
 
 ## Seguridad HTTP
 - Cabeceras en toda respuesta: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store` (las respuestas llevan tokens o datos académicos) y `X-Request-Id`. HSTS lo pone el proxy TLS.
-- CORS por orígenes exactos (`CORS_ALLOWED_ORIGINS`), sin credenciales (la autenticación es Bearer, no cookies); preflight respondido por el middleware.
+- CORS por orígenes exactos (`CORS_ALLOWED_ORIGINS`); las credenciales (cookies) solo se conceden a los orígenes de `AUTH_ALLOWED_ORIGINS`; preflight respondido por el middleware. La API se autoriza con `Authorization: Bearer`; la **única** cookie es el refresh token (`__Secure-edutrak_refresh`, `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`, sin `Domain`), que solo leen `refresh` y `logout`, protegidos contra CSRF (Origin exacto + cabecera `X-EduTrak-Client: web`). Detalle en [`docs/HTTP_AUTH_IMPLEMENTATION.md`](docs/HTTP_AUTH_IMPLEMENTATION.md).
 - Cuerpos JSON: `Content-Type: application/json` (otro → 415; ausente = JSON), máx. 1 MiB (413), campos desconocidos → 400. Evidencias: multipart en streaming con tope de lectura, 2 min de plazo de lectura **solo** en esa ruta (el resto: 15 s) para conexiones móviles lentas.
 - Servidor: `ReadHeaderTimeout` 5 s, `ReadTimeout` 15 s, `WriteTimeout` 30 s, `IdleTimeout` 60 s, cabeceras ≤ 64 KiB, cierre ordenado al recibir SIGTERM (15 s).
 - Rutas inexistentes (404) y métodos incorrectos (405) responden el mismo JSON de error; los errores 500 no incluyen detalle (solo el log, con `request_id`).
@@ -109,9 +110,9 @@ Salud: `GET /healthz`, `GET /readyz`.
 
 | Método | Ruta | Acceso |
 |---|---|---|
-| POST | `/api/auth/login` | público |
-| POST | `/api/auth/refresh` | refresh token (rota) |
-| POST | `/api/auth/logout` | autenticado |
+| POST | `/api/auth/login` | público + CSRF (Origin y `X-EduTrak-Client`); responde el access token en JSON y fija la cookie de refresh |
+| POST | `/api/auth/refresh` | cookie de refresh (rota) + CSRF |
+| POST | `/api/auth/logout` | cookie de refresh + CSRF (idempotente, 204; funciona con el access token vencido) |
 | GET | `/api/auth/me` | autenticado |
 | PATCH | `/api/auth/password` | autenticado (requiere contraseña actual) |
 | GET | `/api/users[?role=&status=&q=&limit=&offset=]` | DIRECTOR (directorio académico paginado: docentes, tutores y alumnos; sin correo ni datos de seguridad) |
@@ -540,6 +541,7 @@ Cada módulo: `domain / application / ports / adapters`.
 **Sesiones**
 - Cambiar contraseña exige la contraseña actual, conserva la sesión desde la que se hizo y revoca todas las demás. El reset de ADMIN revoca todas.
 - Cada sesión revocada guarda su motivo: `ROTATED`, `LOGOUT`, `PASSWORD_CHANGED`, `PASSWORD_RESET`, `REUSE_DETECTED`.
+- **Vigencia**: el access token dura 15 min; la ventana de inactividad del refresh token es `REFRESH_TOKEN_TTL` (7 días, se renueva en cada refresh) y el inicio de sesión tiene un **tope absoluto** `SESSION_ABSOLUTE_TTL` (30 días) que ningún refresh mueve (`auth_sessions.absolute_expires_at`, migración 0013). La sesión termina en lo primero que ocurra.
 - Un refresh token revocado siempre da 401. **Solo** un token `ROTATED` presentado después de 10 s (periodo de gracia para reintentos/doble pestaña) se considera reutilización: se revocan las sesiones activas del usuario y se audita `identity.refresh_reuse_detected`. Un token cerrado por logout o cambio de contraseña nunca afecta a otras sesiones.
 
 **Rate limiting de login** (en memoria, por proceso): se limitan los fallos por cuenta+IP (5) y por IP (150, holgado a propósito porque toda la red universitaria puede salir por una misma IP pública/NAT) en 15 min (`LOGIN_*` en `.env.example`), siempre *antes* de consultar al usuario, así que cuentas existentes e inexistentes se comportan igual (429 + `Retry-After`). La cuenta se combina con la IP para que un tercero no pueda bloquear a la víctima. No almacena contraseñas. Con más de una instancia habría que sustituirlo (puerto `ports.LoginLimiter`).
