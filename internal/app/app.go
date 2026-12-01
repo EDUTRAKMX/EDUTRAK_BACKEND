@@ -59,17 +59,18 @@ func NewIdentityService(db *database.DB, cfg config.Config) (*idapp.Service, err
 		idratelimit.Rule{MaxFailures: cfg.LoginMaxFailuresPerIP, Window: cfg.LoginRateWindow})
 	users := idpg.NewUserRepository(db)
 	return idapp.NewService(idapp.Deps{
-		Limiter:    limiter,
-		Users:      users,
-		Directory:  users,
-		Sessions:   idpg.NewSessionRepository(db),
-		Hasher:     idsecurity.NewArgon2Hasher(idsecurity.DefaultArgon2Params),
-		Tokens:     tokens,
-		Clock:      clock,
-		Audit:      auditpg.NewRecorder(db),
-		Tx:         db,
-		NewID:      uuid.New,
-		RefreshTTL: cfg.RefreshTokenTTL,
+		Limiter:            limiter,
+		Users:              users,
+		Directory:          users,
+		Sessions:           idpg.NewSessionRepository(db),
+		Hasher:             idsecurity.NewArgon2Hasher(idsecurity.DefaultArgon2Params),
+		Tokens:             tokens,
+		Clock:              clock,
+		Audit:              auditpg.NewRecorder(db),
+		Tx:                 db,
+		NewID:              uuid.New,
+		RefreshTTL:         cfg.RefreshTokenTTL,
+		SessionAbsoluteTTL: cfg.SessionAbsoluteTTL,
 	})
 }
 
@@ -199,7 +200,10 @@ func NewHTTPHandler(db *database.DB, cfg config.Config, log *slog.Logger) (http.
 		}
 		httpx.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
-	idhttp.NewHandler(identity, cfg.TrustedProxies).Register(mux)
+	idhttp.NewHandler(identity, cfg.TrustedProxies, idhttp.WebConfig{
+		Cookie:         idhttp.NewCookieConfig(cfg.AuthCookieInsecureDev),
+		AllowedOrigins: cfg.AuthAllowedOrigins,
+	}).Register(mux)
 	acadhttp.NewHandler(NewAcademicService(db), identity).Register(mux)
 	gradeshttp.NewHandler(NewGradesService(db), identity).Register(mux)
 	justifications, err := NewJustificationsService(db, cfg, log)
@@ -210,6 +214,7 @@ func NewHTTPHandler(db *database.DB, cfg config.Config, log *slog.Logger) (http.
 	attendancehttp.NewHandler(NewAttendanceService(db, cfg), identity, cfg.TrustedProxies).Register(mux)
 	tutoringhttp.NewHandler(NewTutoringService(db, cfg), identity).Register(mux)
 	analyticshttp.NewHandler(NewAnalyticsService(db, cfg), identity).Register(mux)
-	// Outermost first: request id/recover/log, security headers, CORS, then routes (JSON 404/405).
-	return httpx.Base(log, httpx.SecurityHeaders(httpx.CORS(cfg.CORSAllowedOrigins, httpx.JSONFallback(mux)))), nil
+	// Outermost first: request id/recover/log, security headers, CORS (credentials only for the auth origins),
+	// then routes (JSON 404/405). CSRF checks sit on the cookie endpoints themselves.
+	return httpx.Base(log, httpx.SecurityHeaders(httpx.CORSWithCredentials(cfg.CORSAllowedOrigins, cfg.AuthAllowedOrigins, httpx.JSONFallback(mux)))), nil
 }

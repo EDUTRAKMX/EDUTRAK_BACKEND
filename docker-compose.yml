@@ -46,7 +46,9 @@ services:
       # Development-only value; the api refuses placeholders when APP_ENV=production.
       JWT_SECRET: ${JWT_SECRET:-dev-only-secret-dev-only-secret-0123456789}
       STORAGE_DIR: /var/lib/edutrak/evidence
-      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:4200}
+      # CSRF allow-list for login/refresh/logout (the Angular dev server by default).
+      AUTH_ALLOWED_ORIGINS: ${AUTH_ALLOWED_ORIGINS:-http://localhost:4200}
       # Compose networking: QR check-in is allowed from anywhere ONLY because this is development.
       ATTENDANCE_ALLOW_ANY_NETWORK: "true"
     depends_on:

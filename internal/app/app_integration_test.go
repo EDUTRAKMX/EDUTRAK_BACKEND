@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/edutrak/backend/internal/app"
+	idhttp "github.com/edutrak/backend/internal/identity/adapters/http"
 	"github.com/edutrak/backend/internal/identity/application"
 	"github.com/edutrak/backend/internal/identity/domain"
 	"github.com/edutrak/backend/internal/platform/config"
 	"github.com/edutrak/backend/internal/platform/database"
 	"github.com/edutrak/backend/internal/platform/database/dbtest"
+	"github.com/edutrak/backend/internal/platform/httpx"
 )
 
 // All accounts below are fictitious.
@@ -37,6 +39,47 @@ type client struct {
 type resp struct {
 	status int
 	body   string
+	header http.Header
+}
+
+// testWebOrigin is the allowed browser origin of the tests (AuthAllowedOrigins).
+const testWebOrigin = "https://app.example.edu"
+
+// refreshCookie returns the refresh token the response put in the HttpOnly cookie ("" when none).
+func (r resp) refreshCookie() string {
+	for _, c := range (&http.Response{Header: r.header}).Cookies() {
+		if c.Name == idhttp.SecureCookieName {
+			return c.Value
+		}
+	}
+	return ""
+}
+
+// cookieHeader is the Cookie request header a browser would send for the refresh token.
+func cookieHeader(refresh string) []string {
+	return []string{"Cookie", idhttp.SecureCookieName + "=" + refresh}
+}
+
+// refresh performs POST /api/auth/refresh the way the web client does: the token only in the cookie.
+func (c client) refresh(refresh string) resp {
+	c.t.Helper()
+	return c.do("POST", "/api/auth/refresh", "", "", cookieHeader(refresh)...)
+}
+
+// logout performs POST /api/auth/logout with only the cookie (no Authorization header).
+func (c client) logout(refresh string) resp {
+	c.t.Helper()
+	return c.do("POST", "/api/auth/logout", "", "", cookieHeader(refresh)...)
+}
+
+// asWebClient adds the headers every cookie endpoint requires from the allowed web origin.
+func asWebClient(req *http.Request) {
+	req.Header.Set("Origin", testWebOrigin)
+	req.Header.Set(httpx.WebClientHeader, httpx.WebClientValue)
+}
+
+func isCookieEndpoint(method, path string) bool {
+	return method == "POST" && (path == "/api/auth/login" || path == "/api/auth/refresh" || path == "/api/auth/logout")
 }
 
 func (c client) do(method, path, token, body string, hdr ...string) resp {
@@ -49,15 +92,24 @@ func (c client) doFrom(remote, method, path, token, body string, hdr ...string) 
 	c.t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.RemoteAddr = remote
+	// The cookie endpoints are CSRF-protected; a browser of the allowed origin sends these two headers.
+	// Tests that need to omit them pass X-Test-Raw or build the request by hand.
+	if raw := len(hdr) >= 2 && hdr[0] == "X-Test-Raw"; isCookieEndpoint(method, path) && !raw {
+		req.Header.Set("Origin", testWebOrigin)
+		req.Header.Set(httpx.WebClientHeader, httpx.WebClientValue)
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	for i := 0; i+1 < len(hdr); i += 2 {
+		if hdr[i] == "X-Test-Raw" {
+			continue
+		}
 		req.Header.Add(hdr[i], hdr[i+1])
 	}
 	rec := httptest.NewRecorder()
 	c.h.ServeHTTP(rec, req)
-	return resp{rec.Code, rec.Body.String()}
+	return resp{rec.Code, rec.Body.String(), rec.Header()}
 }
 
 func mustExecSQL(t *testing.T, db *database.DB, sql string) {
@@ -87,9 +139,10 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 	db := dbtest.New(t)
 	ctx := context.Background()
 	cfg := config.Config{
-		JWTSecret:       []byte("0123456789abcdef0123456789abcdef"),
-		AccessTokenTTL:  15 * time.Minute,
-		RefreshTokenTTL: time.Hour,
+		JWTSecret:          []byte("0123456789abcdef0123456789abcdef"),
+		AccessTokenTTL:     15 * time.Minute,
+		RefreshTokenTTL:    time.Hour,
+		AuthAllowedOrigins: []string{testWebOrigin},
 
 		LoginMaxFailuresPerAccount: 5,
 		LoginMaxFailuresPerIP:      150,
@@ -155,9 +208,12 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 			}
 		}
 		m := r.json(t)
-		adminAccess, adminRefresh = str(m, "access_token"), str(m, "refresh_token")
+		adminAccess, adminRefresh = str(m, "access_token"), r.refreshCookie()
 		if adminAccess == "" || adminRefresh == "" {
 			t.Fatal("missing tokens")
+		}
+		if _, leaked := m["refresh_token"]; leaked || strings.Contains(r.body, adminRefresh) {
+			t.Fatal("the refresh token must only travel in the cookie, never in JSON")
 		}
 		if me := c.do("GET", "/api/auth/me", adminAccess, ""); me.status != 200 || strings.Contains(me.body, "password_hash") || strings.Contains(me.body, "$argon2") {
 			t.Fatalf("me %d %s", me.status, me.body)
@@ -211,7 +267,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 
 	t.Run("admin reset forces password change and kills sessions", func(t *testing.T) {
 		before := login("40000001", studentPass)
-		studentRefresh := str(before.json(t), "refresh_token")
+		studentRefresh := before.refreshCookie()
 		var studentID string
 		if err := db.Q(ctx).QueryRow(ctx, `SELECT id::text FROM users WHERE institutional_number = '40000001'`).Scan(&studentID); err != nil {
 			t.Fatal(err)
@@ -227,7 +283,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 		if r.status != 204 || r.body != "" {
 			t.Fatalf("reset %d %q", r.status, r.body)
 		}
-		if r := c.do("POST", "/api/auth/refresh", "", `{"refresh_token":"`+studentRefresh+`"}`); r.status != 401 {
+		if r := c.refresh(studentRefresh); r.status != 401 {
 			t.Fatalf("refresh after reset: %d, want 401", r.status)
 		}
 		if login("40000001", studentPass).status != 401 {
@@ -253,7 +309,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 		}
 		// A second session, to prove change-password revokes the others (RevokeOthersForUser on real SQL).
 		other := login("40000001", tempPass)
-		otherAccess, otherRefresh := str(other.json(t), "access_token"), str(other.json(t), "refresh_token")
+		otherAccess, otherRefresh := str(other.json(t), "access_token"), other.refreshCookie()
 		if r := c.do("PATCH", "/api/auth/password", tmpAccess, `{"current_password":"`+tempPass+`","new_password":"`+newPass+`"}`); r.status != 204 {
 			t.Fatalf("change: %d %s", r.status, r.body)
 		}
@@ -263,7 +319,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 		if r := c.do("GET", "/api/auth/me", otherAccess, ""); r.status != 401 {
 			t.Fatalf("other session must be revoked: %d", r.status)
 		}
-		if r := c.do("POST", "/api/auth/refresh", "", `{"refresh_token":"`+otherRefresh+`"}`); r.status != 401 {
+		if r := c.refresh(otherRefresh); r.status != 401 {
 			t.Fatalf("other refresh must fail: %d", r.status)
 		}
 		if login("40000001", newPass).json(t)["user"].(map[string]any)["must_change_password"] != false {
@@ -273,10 +329,10 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 
 	t.Run("logout revokes only its session; its refresh token then gives 401 without side effects", func(t *testing.T) {
 		r := login("10000001", adminPass)
-		access, refresh := str(r.json(t), "access_token"), str(r.json(t), "refresh_token")
+		access, refresh := str(r.json(t), "access_token"), r.refreshCookie()
 		otherDevice := str(login("10000001", adminPass).json(t), "access_token")
 
-		if out := c.do("POST", "/api/auth/logout", access, ""); out.status != 204 {
+		if out := c.logout(refresh); out.status != 204 {
 			t.Fatalf("logout %d", out.status)
 		}
 		if me := c.do("GET", "/api/auth/me", access, ""); me.status != 401 {
@@ -285,7 +341,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 		// Backdate the logout so we are well past any grace period.
 		mustExecSQL(t, db, `UPDATE auth_sessions SET revoked_at = revoked_at - interval '1 hour' WHERE revoked_reason = 'LOGOUT'`)
 		for i := 0; i < 2; i++ {
-			if rf := c.do("POST", "/api/auth/refresh", "", `{"refresh_token":"`+refresh+`"}`); rf.status != 401 {
+			if rf := c.refresh(refresh); rf.status != 401 {
 				t.Fatalf("refresh after logout (try %d): %d", i, rf.status)
 			}
 		}
@@ -296,15 +352,15 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 
 	t.Run("refresh rotation and reuse over HTTP", func(t *testing.T) {
 		r := login("10000001", adminPass)
-		first := str(r.json(t), "refresh_token")
-		rot := c.do("POST", "/api/auth/refresh", "", `{"refresh_token":"`+first+`"}`)
-		if rot.status != 200 || str(rot.json(t), "refresh_token") == first {
+		first := r.refreshCookie()
+		rot := c.refresh(first)
+		if rot.status != 200 || rot.refreshCookie() == "" || rot.refreshCookie() == first {
 			t.Fatalf("rotate %d", rot.status)
 		}
 		successor := str(rot.json(t), "access_token")
 
 		// Immediate replay: benign retry.
-		if again := c.do("POST", "/api/auth/refresh", "", `{"refresh_token":"`+first+`"}`); again.status != 401 {
+		if again := c.refresh(first); again.status != 401 {
 			t.Fatalf("replay %d", again.status)
 		}
 		if me := c.do("GET", "/api/auth/me", successor, ""); me.status != 200 {
@@ -312,7 +368,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 		}
 		// Replay after the grace period: real reuse, sessions revoked.
 		mustExecSQL(t, db, `UPDATE auth_sessions SET revoked_at = revoked_at - interval '1 minute' WHERE revoked_reason = 'ROTATED'`)
-		if again := c.do("POST", "/api/auth/refresh", "", `{"refresh_token":"`+first+`"}`); again.status != 401 {
+		if again := c.refresh(first); again.status != 401 {
 			t.Fatalf("late replay %d", again.status)
 		}
 		if me := c.do("GET", "/api/auth/me", successor, ""); me.status != 401 {
@@ -324,9 +380,10 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 		attempt := func(number string) (resp, http.Header) {
 			req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"institutional_number":"`+number+`","password":"wrong-password-123"}`))
 			req.RemoteAddr = "198.51.100.7:1111" // dedicated client so other subtests are unaffected
+			asWebClient(req)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
-			return resp{rec.Code, rec.Body.String()}, rec.Header()
+			return resp{rec.Code, rec.Body.String(), rec.Header()}, rec.Header()
 		}
 		var blocked []resp
 		for _, number := range []string{"10000001", "88888888"} { // existing admin, non-existing
@@ -362,6 +419,7 @@ func TestAPIEndToEndOnPostgres(t *testing.T) {
 			req := httptest.NewRequest("POST", "/api/auth/login",
 				strings.NewReader(`{"institutional_number":"`+fmt.Sprintf("7000%04d", i)+`","password":"wrong-password-123"}`))
 			req.RemoteAddr = "203.0.113.50:2222"
+			asWebClient(req)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != 401 {
