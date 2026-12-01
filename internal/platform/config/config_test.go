@@ -16,6 +16,8 @@ func validEnv() map[string]string {
 	return map[string]string{
 		"DATABASE_URL": "postgres://u:p@localhost:5432/db",
 		"JWT_SECRET":   "k3Zp9Qv1Lm8Xt4Rw7Yb2Nc6Hd5Gf0Ja!", // fictitious but not a placeholder
+		// Required in production (the public https origin of the web app); harmless elsewhere.
+		"AUTH_ALLOWED_ORIGINS": "https://app.example.edu",
 	}
 }
 

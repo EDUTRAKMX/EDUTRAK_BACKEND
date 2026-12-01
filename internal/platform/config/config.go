@@ -25,7 +25,17 @@ type Config struct {
 	JWTSecret       []byte
 	AccessTokenTTL  time.Duration
 	RefreshTokenTTL time.Duration
-	QRTokenTTL      time.Duration
+	// SessionAbsoluteTTL is the hard cap on a login counted from sign-in; refreshing never extends it.
+	SessionAbsoluteTTL time.Duration
+	QRTokenTTL         time.Duration
+	// AuthAllowedOrigins are the only browser origins (exact scheme://host[:port]) that may call the
+	// cookie-based endpoints login, refresh and logout. It is the CSRF allow-list and it is independent of
+	// CORS: with Angular and the API behind one NGINX origin CORS stays empty but this list is still needed,
+	// because browsers send Origin on same-origin POSTs too.
+	AuthAllowedOrigins []string
+	// AuthCookieInsecureDev is the only way to get a refresh cookie without Secure (and without the
+	// __Secure- name prefix), for plain-http local development. It is rejected outside APP_ENV=development.
+	AuthCookieInsecureDev bool
 	// AllowedNetworks are the institutional networks from which attendance may be registered.
 	AllowedNetworks []netip.Prefix
 	// TrustedProxies are the only peers whose X-Forwarded-For header is honoured.
@@ -58,6 +68,19 @@ type Config struct {
 }
 
 const minJWTSecretBytes = 32
+
+// MaxSessionAbsoluteTTL is the approved MVP ceiling for the absolute life of a login (30 days). Raising it
+// needs an explicit, authorized change of this constant, not just a different environment variable.
+const MaxSessionAbsoluteTTL = 720 * time.Hour
+
+// Environments are the only legitimate APP_ENV values. Matching is exact and case-sensitive on purpose:
+// every production safeguard is keyed on "production", so a typo such as "Production" or "prod" must stop
+// the process instead of silently skipping them. An unset or blank APP_ENV means "development" (the
+// documented default); an unknown value is never mapped to anything.
+const (
+	EnvDevelopment = "development"
+	EnvProduction  = "production"
+)
 
 // Load reads configuration using getenv (os.Getenv in production).
 func Load(getenv func(string) string) (Config, error) {
@@ -119,6 +142,35 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		cfg.CORSAllowedOrigins = append(cfg.CORSAllowedOrigins, o)
 	}
+	for _, o := range strings.Split(getenv("AUTH_ALLOWED_ORIGINS"), ",") {
+		if o = strings.TrimSpace(o); o == "" {
+			continue
+		}
+		if err := httpx.ValidateOrigin(o); err != nil {
+			errs = append(errs, fmt.Errorf("AUTH_ALLOWED_ORIGINS: %q: %w", o, err))
+			continue
+		}
+		cfg.AuthAllowedOrigins = append(cfg.AuthAllowedOrigins, o)
+	}
+	cfg.SessionAbsoluteTTL = dur("SESSION_ABSOLUTE_TTL", "720h")
+	if cfg.SessionAbsoluteTTL < cfg.RefreshTokenTTL {
+		errs = append(errs, errors.New("SESSION_ABSOLUTE_TTL must not be shorter than REFRESH_TOKEN_TTL"))
+	}
+	if cfg.SessionAbsoluteTTL > MaxSessionAbsoluteTTL {
+		errs = append(errs, errors.New("SESSION_ABSOLUTE_TTL must be at most 720h (30 days, the approved MVP maximum)"))
+	}
+	insecureCookie, err := strconv.ParseBool(opt("AUTH_COOKIE_INSECURE_DEV", "false"))
+	if err != nil {
+		errs = append(errs, errors.New("AUTH_COOKIE_INSECURE_DEV must be true or false"))
+	}
+	cfg.AuthCookieInsecureDev = insecureCookie
+	if insecureCookie && cfg.Env != "development" {
+		errs = append(errs, errors.New("AUTH_COOKIE_INSECURE_DEV is only allowed when APP_ENV=development"))
+	}
+	if len(cfg.AuthAllowedOrigins) == 0 && cfg.Env == "development" {
+		// Convenience for local work only: the Angular dev server. Never applied to any other environment.
+		cfg.AuthAllowedOrigins = []string{"http://localhost:4200"}
+	}
 	if port, err := strconv.Atoi(cfg.HTTPPort); err != nil || port < 1 || port > 65535 {
 		errs = append(errs, errors.New("HTTP_PORT must be a valid port"))
 	}
@@ -170,6 +222,9 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, errors.New("ATTENDANCE_ALLOW_ANY_NETWORK must be true or false"))
 	}
 	cfg.AttendanceAllowAnyNetwork = allowAny
+	if cfg.Env != EnvDevelopment && cfg.Env != EnvProduction {
+		errs = append(errs, fmt.Errorf("APP_ENV must be exactly %q or %q (got %q)", EnvDevelopment, EnvProduction, cfg.Env))
+	}
 	if cfg.Env == "production" {
 		// Production must never fall back to "any network": it needs explicit institutional ranges.
 		if allowAny {
@@ -188,6 +243,16 @@ func Load(getenv func(string) string) (Config, error) {
 		for _, o := range cfg.CORSAllowedOrigins {
 			if strings.HasPrefix(o, "http://") && !strings.HasPrefix(o, "http://localhost") && !strings.HasPrefix(o, "http://127.0.0.1") {
 				errs = append(errs, fmt.Errorf("CORS_ALLOWED_ORIGINS: %s is plain http; use https in production", o))
+			}
+		}
+		// The refresh cookie is an ambient credential: production needs an explicit https allow-list (no
+		// localhost, no plain http) and may never run with the insecure-cookie escape hatch.
+		if len(cfg.AuthAllowedOrigins) == 0 {
+			errs = append(errs, errors.New("AUTH_ALLOWED_ORIGINS is required when APP_ENV=production (the public https origin of the web app)"))
+		}
+		for _, o := range cfg.AuthAllowedOrigins {
+			if !strings.HasPrefix(o, "https://") {
+				errs = append(errs, fmt.Errorf("AUTH_ALLOWED_ORIGINS: %s must be https in production", o))
 			}
 		}
 		// Evidence must live outside the web root: require an explicit absolute directory.
