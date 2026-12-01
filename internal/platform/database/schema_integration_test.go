@@ -436,8 +436,8 @@ func TestAuthSessionRevocationConstraints(t *testing.T) {
 	db := dbtest.New(t)
 	user := insertUser(t, db, "10000001")
 	ins := func(hash, revokedAt, reason string) error {
-		return execErr(db, `INSERT INTO auth_sessions (id, user_id, refresh_token_hash, expires_at, revoked_at, revoked_reason)
-			VALUES ($1, $2, $3, now() + interval '1 day', NULLIF($4, '')::timestamptz, NULLIF($5, ''))`,
+		return execErr(db, `INSERT INTO auth_sessions (id, user_id, refresh_token_hash, expires_at, absolute_expires_at, revoked_at, revoked_reason)
+			VALUES ($1, $2, $3, now() + interval '1 day', now() + interval '30 days', NULLIF($4, '')::timestamptz, NULLIF($5, ''))`,
 			uuid.New(), user, hash, revokedAt, reason)
 	}
 	h := func(c string) string { return strings.Repeat(c, 64) }

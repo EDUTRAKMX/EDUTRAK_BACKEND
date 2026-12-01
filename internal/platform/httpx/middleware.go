@@ -45,12 +45,24 @@ const corsMaxAge = 10 * time.Minute
 // CORS allows cross-origin browser calls only from the explicit origins given (exact,
 // case-sensitive match against the Origin header). With no origins it adds nothing, so the
 // browser's same-origin policy applies. Authentication uses a Bearer header, never cookies, so
-// credentials are not enabled. Preflight (OPTIONS with Access-Control-Request-Method) is answered
+// credentials are not enabled (see CORSWithCredentials for the cookie endpoints). Preflight (OPTIONS with Access-Control-Request-Method) is answered
 // here with 204 and never reaches the routes.
 func CORS(origins []string, next http.Handler) http.Handler {
+	return CORSWithCredentials(origins, nil, next)
+}
+
+// CORSWithCredentials is CORS plus Access-Control-Allow-Credentials: true, granted ONLY to origins that
+// are in both lists (credentialed must be a subset of origins in practice: an origin that is not CORS
+// allowed never gets any header). The origin is always echoed exactly, never "*", and an origin outside
+// credentialed gets the plain CORS answer without the credentials flag.
+func CORSWithCredentials(origins, credentialed []string, next http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(origins))
 	for _, o := range origins {
 		allowed[o] = struct{}{}
+	}
+	withCreds := make(map[string]struct{}, len(credentialed))
+	for _, o := range credentialed {
+		withCreds[o] = struct{}{}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -70,12 +82,15 @@ func CORS(origins []string, next http.Handler) http.Handler {
 		}
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", origin)
+		if _, ok := withCreds[origin]; ok {
+			h.Set("Access-Control-Allow-Credentials", "true")
+		}
 		h.Set("Access-Control-Expose-Headers", "X-Request-Id, Retry-After, Content-Disposition, WWW-Authenticate")
 		if isPreflight(r) {
 			h.Add("Vary", "Access-Control-Request-Method")
 			h.Add("Vary", "Access-Control-Request-Headers")
 			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, OPTIONS")
-			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, "+WebClientHeader)
 			h.Set("Access-Control-Max-Age", strconv.Itoa(int(corsMaxAge.Seconds())))
 			w.WriteHeader(http.StatusNoContent)
 			return

@@ -16,6 +16,11 @@ type UserRepository interface {
 	Create(ctx context.Context, u *domain.User) error
 	FindByInstitutionalNumber(ctx context.Context, number string) (*domain.User, error)
 	FindByID(ctx context.Context, id uuid.UUID) (*domain.User, error)
+	// FindByIDForShare is FindByID that also takes a shared row lock until the surrounding transaction ends.
+	// Refresh uses it so a rotation and a password change/reset of the same user are strictly ordered: the
+	// change takes the row exclusively (UpdatePassword), so it either completes first (and the rotation then
+	// fails) or waits for the rotation to commit (and then revokes its successor too).
+	FindByIDForShare(ctx context.Context, id uuid.UUID) (*domain.User, error)
 	UpdatePassword(ctx context.Context, id uuid.UUID, hash string, mustChange bool) error
 }
 
@@ -35,6 +40,10 @@ type SessionRepository interface {
 	// atomic, so only one of several concurrent callers gets true. An already
 	// revoked session keeps its original reason.
 	Revoke(ctx context.Context, id uuid.UUID, at time.Time, reason domain.RevokeReason) (revoked bool, err error)
+	// RevokeSuccessor revokes the active session that a rotation created at the very instant rotatedAt
+	// (a rotation stores the same timestamp as the old session's revoked_at and the new one's created_at).
+	// It lets a logout that raced with a refresh close the session the refresh just created.
+	RevokeSuccessor(ctx context.Context, userID uuid.UUID, rotatedAt, at time.Time, reason domain.RevokeReason) error
 	// RevokeAllForUser revokes every ACTIVE session of the user.
 	RevokeAllForUser(ctx context.Context, userID uuid.UUID, at time.Time, reason domain.RevokeReason) error
 	// RevokeOthersForUser revokes every active session of the user except keepID.

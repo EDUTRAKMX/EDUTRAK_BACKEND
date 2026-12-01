@@ -51,6 +51,9 @@ func (f *fakeUsers) FindByID(_ context.Context, id uuid.UUID) (*domain.User, err
 	}
 	return nil, domain.ErrUserNotFound
 }
+func (f *fakeUsers) FindByIDForShare(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	return f.FindByID(ctx, id)
+}
 func (f *fakeUsers) UpdatePassword(_ context.Context, id uuid.UUID, hash string, must bool) error {
 	u, ok := f.byID[id]
 	if !ok {
@@ -90,6 +93,14 @@ func (f *fakeSessions) Revoke(_ context.Context, id uuid.UUID, at time.Time, why
 	}
 	s.RevokedAt, s.RevokedReason = &at, why
 	return true, nil
+}
+func (f *fakeSessions) RevokeSuccessor(_ context.Context, uid uuid.UUID, rotatedAt, at time.Time, why domain.RevokeReason) error {
+	for _, s := range f.byID {
+		if s.UserID == uid && s.CreatedAt.Equal(rotatedAt) && s.RevokedAt == nil {
+			s.RevokedAt, s.RevokedReason = &at, why
+		}
+	}
+	return nil
 }
 func (f *fakeSessions) RevokeAllForUser(_ context.Context, uid uuid.UUID, at time.Time, why domain.RevokeReason) error {
 	for _, s := range f.byID {

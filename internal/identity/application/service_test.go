@@ -86,8 +86,7 @@ func TestAuthenticate(t *testing.T) {
 		e := newEnv(t)
 		u := e.addUser("20240001", true, domain.RoleStudent)
 		res := login(e, u)
-		p, _ := e.svc.Authenticate(context.Background(), res.AccessToken)
-		if err := e.svc.Logout(context.Background(), p); err != nil {
+		if err := e.svc.Logout(context.Background(), res.RefreshToken); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := e.svc.Authenticate(context.Background(), res.AccessToken); !errors.Is(err, domain.ErrUnauthenticated) {
@@ -184,8 +183,7 @@ func TestRefresh(t *testing.T) {
 	t.Run("refresh after logout is 401 and does not touch other sessions", func(t *testing.T) {
 		e, first := setup(t)
 		other, _ := e.svc.Login(context.Background(), LoginInput{InstitutionalNumber: "20240001", Password: goodPassword})
-		p, _ := e.svc.Authenticate(context.Background(), first.AccessToken)
-		if err := e.svc.Logout(context.Background(), p); err != nil {
+		if err := e.svc.Logout(context.Background(), first.RefreshToken); err != nil {
 			t.Fatal(err)
 		}
 		e.clock.now = e.clock.now.Add(11 * time.Second) // beyond the grace period, access tokens still valid
@@ -235,18 +233,14 @@ func TestLogoutThenRefreshFails(t *testing.T) {
 	e := newEnv(t)
 	e.addUser("20240001", true, domain.RoleStudent)
 	res, _ := e.svc.Login(context.Background(), LoginInput{InstitutionalNumber: "20240001", Password: goodPassword})
-	p, err := e.svc.Authenticate(context.Background(), res.AccessToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.svc.Logout(context.Background(), p); err != nil {
+	if err := e.svc.Logout(context.Background(), res.RefreshToken); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.svc.Refresh(context.Background(), res.RefreshToken, "", ""); !errors.Is(err, domain.ErrUnauthenticated) {
 		t.Fatalf("refresh after logout: err = %v", err)
 	}
 	// Logging out twice is harmless and is audited once.
-	if err := e.svc.Logout(context.Background(), p); err != nil {
+	if err := e.svc.Logout(context.Background(), res.RefreshToken); err != nil {
 		t.Fatalf("second logout: %v", err)
 	}
 	if got := e.auditActions(); len(got) != 1 || got[0] != "identity.logout" || e.audit.events[0].ActorUserID == nil {

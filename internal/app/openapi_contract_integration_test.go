@@ -115,8 +115,13 @@ func TestOpenAPISpecIsValidAndMatchesTheRoutes(t *testing.T) {
 func TestEveryDocumentedOperationRequiresAuthentication(t *testing.T) {
 	doc, _ := loadSpec(t)
 	w := newWorld(t)
+	// Operations that are not protected by a Bearer token. login, refresh and logout are the cookie endpoints
+	// (CSRF-checked; refresh and logout are authorized by the refresh cookie, which TestPhase9* covers).
+	// logout used to need a Bearer token; since Phase 9.1 it works with an expired access token, so it
+	// answers 204 to anyone and merely does nothing without a valid cookie.
 	public := map[string]bool{
 		"GET /healthz": true, "GET /readyz": true, "POST /api/auth/login": true, "POST /api/auth/refresh": true,
+		"POST /api/auth/logout": true,
 	}
 	id := uuid.NewString()
 	n := 0
@@ -197,7 +202,7 @@ func (c *contract) call(who, method, path, body string, wantStatus int, hdr ...s
 	if rec.Body.Len() == 0 {
 		return nil
 	}
-	return resp{rec.Code, rec.Body.String()}.json(c.t)
+	return resp{rec.Code, rec.Body.String(), rec.Header()}.json(c.t)
 }
 
 func truncate(s string, n int) string {

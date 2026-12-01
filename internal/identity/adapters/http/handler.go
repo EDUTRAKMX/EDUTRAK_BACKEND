@@ -20,7 +20,7 @@ type Service interface {
 	Authenticator
 	Login(ctx context.Context, in application.LoginInput) (*application.AuthResult, error)
 	Refresh(ctx context.Context, refreshToken, userAgent, ip string) (*application.AuthResult, error)
-	Logout(ctx context.Context, p domain.Principal) error
+	Logout(ctx context.Context, refreshToken string) error
 	Me(ctx context.Context, p domain.Principal) (*domain.User, error)
 	ChangePassword(ctx context.Context, p domain.Principal, current, next string) error
 	ResetPassword(ctx context.Context, p domain.Principal, targetID uuid.UUID, temporary string) error
@@ -28,20 +28,45 @@ type Service interface {
 	ListDirectory(ctx context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error)
 }
 
+// WebConfig is the browser-facing part of the authentication transport.
+type WebConfig struct {
+	Cookie CookieConfig
+	// AllowedOrigins is the CSRF allow-list for login, refresh and logout (exact origins). Empty refuses
+	// every request to those three endpoints.
+	AllowedOrigins []string
+	// Now is the clock used for cookie lifetimes; nil means time.Now.
+	Now func() time.Time
+}
+
 type Handler struct {
 	svc            Service
 	trustedProxies []netip.Prefix
+	web            WebConfig
 }
 
-func NewHandler(svc Service, trustedProxies []netip.Prefix) *Handler {
-	return &Handler{svc: svc, trustedProxies: trustedProxies}
+func NewHandler(svc Service, trustedProxies []netip.Prefix, web WebConfig) *Handler {
+	if web.Now == nil {
+		web.Now = time.Now
+	}
+	if web.Cookie.Name == "" {
+		web.Cookie = NewCookieConfig(false)
+	}
+	return &Handler{svc: svc, trustedProxies: trustedProxies, web: web}
+}
+
+// csrf wraps the cookie-based endpoints. It runs before the handler, so a rejected request neither
+// reads the body nor touches a session.
+func (h *Handler) csrf(next http.HandlerFunc) http.Handler {
+	return httpx.RequireWebOrigin(h.web.AllowedOrigins, next)
 }
 
 // Register mounts the identity routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/auth/login", h.login)
-	mux.HandleFunc("POST /api/auth/refresh", h.refresh)
-	mux.Handle("POST /api/auth/logout", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.logout)))
+	// Cookie-based endpoints: CSRF-checked, and the refresh token is only ever read from / written to the
+	// HttpOnly cookie. Logout does not need a Bearer token: the cookie identifies the session.
+	mux.Handle("POST /api/auth/login", h.csrf(h.login))
+	mux.Handle("POST /api/auth/refresh", h.csrf(h.refresh))
+	mux.Handle("POST /api/auth/logout", h.csrf(h.logout))
 	mux.Handle("GET /api/auth/me", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.me)))
 	mux.Handle("PATCH /api/auth/password", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.changePassword)))
 
@@ -72,17 +97,23 @@ func toUserDTO(u *domain.User) userDTO {
 	return userDTO{u.ID, u.InstitutionalNumber, u.Email, u.FirstName, u.LastName, roles, u.MustChangePassword}
 }
 
+// authDTO deliberately has no refresh token field: the web client receives it only as an HttpOnly cookie.
 type authDTO struct {
 	TokenType        string    `json:"token_type"`
 	AccessToken      string    `json:"access_token"`
 	AccessExpiresAt  time.Time `json:"access_expires_at"`
-	RefreshToken     string    `json:"refresh_token"`
-	RefreshExpiresAt time.Time `json:"refresh_expires_at"`
+	SessionExpiresAt time.Time `json:"session_expires_at"`
 	User             userDTO   `json:"user"`
 }
 
 func toAuthDTO(r *application.AuthResult) authDTO {
-	return authDTO{"Bearer", r.AccessToken, r.AccessExpiresAt, r.RefreshToken, r.RefreshExpiresAt, toUserDTO(r.User)}
+	return authDTO{"Bearer", r.AccessToken, r.AccessExpiresAt, r.SessionExpiresAt, toUserDTO(r.User)}
+}
+
+// respondAuth sends the refresh cookie and then the JSON body (cookie first: headers must precede it).
+func (h *Handler) respondAuth(w http.ResponseWriter, res *application.AuthResult) {
+	h.web.Cookie.set(w, res.RefreshToken, res.RefreshExpiresAt, h.web.Now())
+	httpx.JSON(w, http.StatusOK, toAuthDTO(res))
 }
 
 func (h *Handler) clientIP(r *http.Request) string {
@@ -109,31 +140,35 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, toAuthDTO(res))
+	h.respondAuth(w, res)
 }
 
+// refresh takes the token ONLY from the cookie; the body is never read, so a token in a body or a query
+// string is ignored. A failed refresh does not touch the cookie: concurrent tabs share one cookie jar and
+// the loser of a rotation race must not erase the cookie the winner has just set.
 func (h *Handler) refresh(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.Error(w, r, err)
-		return
-	}
-	res, err := h.svc.Refresh(r.Context(), req.RefreshToken, r.UserAgent(), h.clientIP(r))
+	res, err := h.svc.Refresh(r.Context(), h.web.Cookie.read(r), r.UserAgent(), h.clientIP(r))
 	if err != nil {
 		httpx.Error(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, toAuthDTO(res))
+	h.respondAuth(w, res)
 }
 
+// logout ends the session named by the cookie and always deletes the cookie. It answers 204 whether or
+// not there was a live session (nothing is revealed about why), so repeating it is harmless.
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	p, _ := PrincipalFrom(r.Context())
-	if err := h.svc.Logout(r.Context(), p); err != nil {
-		httpx.Error(w, r, err)
-		return
+	tokens := h.web.Cookie.readAll(r)
+	if len(tokens) == 0 {
+		tokens = []string{""}
 	}
+	for _, token := range tokens {
+		if err := h.svc.Logout(r.Context(), token); err != nil {
+			httpx.Error(w, r, err)
+			return
+		}
+	}
+	h.web.Cookie.clear(w)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -47,6 +47,11 @@ func (r *UserRepository) FindByID(ctx context.Context, id uuid.UUID) (*domain.Us
 	return scanUser(r.db.Q(ctx).QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id = $1`, id))
 }
 
+// FindByIDForShare locks the user row in share mode until the transaction ends (see ports.UserRepository).
+func (r *UserRepository) FindByIDForShare(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	return scanUser(r.db.Q(ctx).QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id = $1 FOR SHARE OF u`, id))
+}
+
 // Create inserts the user and its roles. Call it inside a transaction (the
 // application layer does) so a failure cannot leave a user without roles.
 func (r *UserRepository) Create(ctx context.Context, u *domain.User) error {
@@ -157,12 +162,12 @@ type SessionRepository struct{ db *database.DB }
 
 func NewSessionRepository(db *database.DB) *SessionRepository { return &SessionRepository{db: db} }
 
-const sessionColumns = `id, user_id, refresh_token_hash, COALESCE(user_agent, ''), COALESCE(host(ip_address), ''), created_at, expires_at, revoked_at, COALESCE(revoked_reason, '')`
+const sessionColumns = `id, user_id, refresh_token_hash, COALESCE(user_agent, ''), COALESCE(host(ip_address), ''), created_at, expires_at, absolute_expires_at, revoked_at, COALESCE(revoked_reason, '')`
 
 func scanSession(row pgx.Row) (*domain.Session, error) {
 	var s domain.Session
 	var reason string
-	err := row.Scan(&s.ID, &s.UserID, &s.RefreshTokenHash, &s.UserAgent, &s.IPAddress, &s.CreatedAt, &s.ExpiresAt, &s.RevokedAt, &reason)
+	err := row.Scan(&s.ID, &s.UserID, &s.RefreshTokenHash, &s.UserAgent, &s.IPAddress, &s.CreatedAt, &s.ExpiresAt, &s.AbsoluteExpiresAt, &s.RevokedAt, &reason)
 	s.RevokedReason = domain.RevokeReason(reason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrUnauthenticated
@@ -175,9 +180,9 @@ func scanSession(row pgx.Row) (*domain.Session, error) {
 
 func (r *SessionRepository) Create(ctx context.Context, s *domain.Session) error {
 	_, err := r.db.Q(ctx).Exec(ctx,
-		`INSERT INTO auth_sessions (id, user_id, refresh_token_hash, user_agent, ip_address, created_at, expires_at)
-		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, '')::inet, $6, $7)`,
-		s.ID, s.UserID, s.RefreshTokenHash, truncate(s.UserAgent, 255), s.IPAddress, s.CreatedAt, s.ExpiresAt)
+		`INSERT INTO auth_sessions (id, user_id, refresh_token_hash, user_agent, ip_address, created_at, expires_at, absolute_expires_at)
+		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, '')::inet, $6, $7, $8)`,
+		s.ID, s.UserID, s.RefreshTokenHash, truncate(s.UserAgent, 255), s.IPAddress, s.CreatedAt, s.ExpiresAt, s.AbsoluteExpiresAt)
 	return err
 }
 
@@ -196,6 +201,13 @@ func (r *SessionRepository) Revoke(ctx context.Context, id uuid.UUID, at time.Ti
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func (r *SessionRepository) RevokeSuccessor(ctx context.Context, userID uuid.UUID, rotatedAt, at time.Time, reason domain.RevokeReason) error {
+	_, err := r.db.Q(ctx).Exec(ctx,
+		`UPDATE auth_sessions SET revoked_at = $3, revoked_reason = $4 WHERE user_id = $1 AND created_at = $2 AND revoked_at IS NULL`,
+		userID, rotatedAt, at, string(reason))
+	return err
 }
 
 func (r *SessionRepository) RevokeAllForUser(ctx context.Context, userID uuid.UUID, at time.Time, reason domain.RevokeReason) error {

@@ -77,10 +77,13 @@ func TestSessionIsActive(t *testing.T) {
 		s    Session
 		want bool
 	}{
-		{"active", Session{ExpiresAt: now.Add(time.Hour)}, true},
-		{"expired", Session{ExpiresAt: now.Add(-time.Second)}, false},
-		{"expires exactly now", Session{ExpiresAt: now}, false},
-		{"revoked", Session{ExpiresAt: now.Add(time.Hour), RevokedAt: &revoked}, false},
+		{"active", Session{ExpiresAt: now.Add(time.Hour), AbsoluteExpiresAt: now.Add(48 * time.Hour)}, true},
+		{"expired by inactivity", Session{ExpiresAt: now.Add(-time.Second), AbsoluteExpiresAt: now.Add(48 * time.Hour)}, false},
+		{"inactivity expires exactly now", Session{ExpiresAt: now, AbsoluteExpiresAt: now.Add(48 * time.Hour)}, false},
+		{"revoked", Session{ExpiresAt: now.Add(time.Hour), AbsoluteExpiresAt: now.Add(48 * time.Hour), RevokedAt: &revoked}, false},
+		{"absolute limit reached even though inactivity is open", Session{ExpiresAt: now.Add(time.Hour), AbsoluteExpiresAt: now}, false},
+		{"absolute limit passed", Session{ExpiresAt: now.Add(time.Hour), AbsoluteExpiresAt: now.Add(-time.Second)}, false},
+		{"absolute limit missing fails closed", Session{ExpiresAt: now.Add(time.Hour)}, false},
 	}
 	for _, tt := range tests {
 		if got := tt.s.IsActive(now); got != tt.want {

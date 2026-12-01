@@ -1,5 +1,7 @@
 # Plan de integración de la autenticación HTTP Angular ↔ Go
 
+> **ACTUALIZACIÓN (Fase 9.1): la parte de backend de este plan está IMPLEMENTADA.** Decisiones tomadas: cookie `HttpOnly` para el refresh token (alternativa recomendada), **sin** modo alternativo por cuerpo, tope absoluto de sesión de 30 días configurable y logout por cookie. Lo que describen las secciones de abajo como «estado actual» corresponde a la línea base de la Fase 8; el comportamiento vigente está en [`HTTP_AUTH_IMPLEMENTATION.md`](HTTP_AUTH_IMPLEMENTATION.md) y la guía para Angular en [`ANGULAR_AUTH_INTEGRATION_GUIDE.md`](ANGULAR_AUTH_INTEGRATION_GUIDE.md). La Fase 9.2 (Angular) aún no se ha realizado.
+
 > Fase 8: **análisis y recomendación**. No se ha cambiado ningún endpoint de autenticación ni el transporte del refresh token, y no se ha tocado el frontend. La implementación queda reservada para la **Fase 9, previa aprobación**. Todo lo marcado «verificado» se comprobó leyendo el código de `internal/identity`, `internal/platform/httpx` y `internal/platform/netx`; lo marcado «recomendación» o «propuesta» **no existe todavía**.
 
 ## 1. Estado actual de Identity (verificado)
