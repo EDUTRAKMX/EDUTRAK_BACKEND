@@ -17,6 +17,7 @@ import (
 	"github.com/edutrak/backend/internal/identity/domain"
 	"github.com/edutrak/backend/internal/platform/config"
 	"github.com/edutrak/backend/internal/platform/database"
+	"github.com/edutrak/backend/internal/platform/httpx"
 )
 
 // Demo data is entirely FICTITIOUS. It is created through the real API of the application (so every
@@ -36,9 +37,12 @@ var demoStudents = []struct{ number, first, last string }{
 }
 
 type demoClient struct {
-	h     http.Handler
-	token map[string]string // institutional number -> access token
-	ids   map[string]string // institutional number -> user id
+	h http.Handler
+	// origin is sent as the browser's Origin on the cookie endpoints (login), which are CSRF-protected:
+	// the seed talks to the real handler like any other non-browser client, with an allowed origin.
+	origin string
+	token  map[string]string // institutional number -> access token
+	ids    map[string]string // institutional number -> user id
 }
 
 func (c *demoClient) do(who, method, path, body string) (map[string]any, error) {
@@ -49,6 +53,10 @@ func (c *demoClient) do(who, method, path, body string) (map[string]any, error) 
 	}
 	if t := c.token[who]; t != "" {
 		req.Header.Set("Authorization", "Bearer "+t)
+	}
+	if path == "/api/auth/login" {
+		req.Header.Set("Origin", c.origin)
+		req.Header.Set(httpx.WebClientHeader, httpx.WebClientValue)
 	}
 	rec := httptest.NewRecorder()
 	c.h.ServeHTTP(rec, req)
@@ -91,7 +99,10 @@ func runDemo(ctx context.Context, cfg config.Config, db *database.DB) error {
 	if err != nil {
 		return err
 	}
-	c := &demoClient{token: map[string]string{}, ids: map[string]string{}}
+	if len(cfg.AuthAllowedOrigins) == 0 {
+		return errors.New("AUTH_ALLOWED_ORIGINS is empty: the demo seed logs in through the real API, which requires an allowed origin")
+	}
+	c := &demoClient{origin: cfg.AuthAllowedOrigins[0], token: map[string]string{}, ids: map[string]string{}}
 
 	type acct struct {
 		number, first, last string

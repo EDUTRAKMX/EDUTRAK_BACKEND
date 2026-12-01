@@ -42,7 +42,7 @@ func newWorldWith(t *testing.T, mutate func(*config.Config)) *world {
 	t.Helper()
 	db := dbtest.New(t)
 	cfg := config.Config{
-		JWTSecret: []byte("0123456789abcdef0123456789abcdef"), AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: time.Hour,
+		JWTSecret: []byte("0123456789abcdef0123456789abcdef"), AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: time.Hour, AuthAllowedOrigins: []string{testWebOrigin},
 		LoginMaxFailuresPerAccount: 5, LoginMaxFailuresPerIP: 150, LoginRateWindow: 15 * time.Minute,
 	}
 	if mutate != nil {

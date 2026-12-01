@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,9 @@ func (f *fakeUsers) FindByID(_ context.Context, id uuid.UUID) (*domain.User, err
 	}
 	return nil, domain.ErrUserNotFound
 }
+func (f *fakeUsers) FindByIDForShare(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	return f.FindByID(ctx, id)
+}
 func (f *fakeUsers) UpdatePassword(_ context.Context, id uuid.UUID, hash string, must bool) error {
 	u, ok := f.byID[id]
 	if !ok {
@@ -89,6 +93,14 @@ func (f *fakeSessions) Revoke(_ context.Context, id uuid.UUID, at time.Time, why
 	}
 	s.RevokedAt, s.RevokedReason = &at, why
 	return true, nil
+}
+func (f *fakeSessions) RevokeSuccessor(_ context.Context, uid uuid.UUID, rotatedAt, at time.Time, why domain.RevokeReason) error {
+	for _, s := range f.byID {
+		if s.UserID == uid && s.CreatedAt.Equal(rotatedAt) && s.RevokedAt == nil {
+			s.RevokedAt, s.RevokedReason = &at, why
+		}
+	}
+	return nil
 }
 func (f *fakeSessions) RevokeAllForUser(_ context.Context, uid uuid.UUID, at time.Time, why domain.RevokeReason) error {
 	for _, s := range f.byID {
@@ -219,7 +231,7 @@ func newEnv(t *testing.T) *env {
 		limiter:  newFakeLimiter(3),
 	}
 	svc, err := NewService(Deps{
-		Users: e.users, Sessions: e.sessions, Hasher: fakeHasher{}, Tokens: &fakeTokens{},
+		Users: e.users, Directory: e.users, Sessions: e.sessions, Hasher: fakeHasher{}, Tokens: &fakeTokens{},
 		Clock: e.clock, Audit: e.audit, Tx: fakeTx{}, Limiter: e.limiter, NewID: uuid.New, RefreshTTL: 24 * time.Hour,
 		ReuseGrace: 10 * time.Second,
 	})
@@ -242,4 +254,49 @@ func (e *env) addUser(number string, active bool, roles ...domain.Role) *domain.
 
 func principalOf(u *domain.User) domain.Principal {
 	return domain.Principal{UserID: u.ID, SessionID: uuid.New(), Roles: u.Roles}
+}
+
+// ListDirectory is an in-memory stand-in for the PostgreSQL directory query (its real behaviour is
+// verified against PostgreSQL in the adapter tests). It mirrors the contract: academic roles only,
+// status filter, case-insensitive text search, deterministic order, paging, total before paging.
+func (f *fakeUsers) ListDirectory(_ context.Context, flt domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	var all []domain.DirectoryEntry
+	for _, u := range f.byID {
+		var roles []domain.Role
+		for _, r := range u.Roles {
+			if domain.IsDirectoryRole(r) {
+				roles = append(roles, r)
+			}
+		}
+		if len(roles) == 0 {
+			continue
+		}
+		if flt.Role != nil && !u.HasRole(*flt.Role) {
+			continue
+		}
+		if (flt.Status == domain.DirectoryActive && !u.IsActive) || (flt.Status == domain.DirectoryInactive && u.IsActive) {
+			continue
+		}
+		hay := strings.ToLower(u.FirstName + " " + u.LastName + " " + u.InstitutionalNumber)
+		if flt.Query != "" && !strings.Contains(hay, strings.ToLower(flt.Query)) {
+			continue
+		}
+		all = append(all, domain.DirectoryEntry{ID: u.ID, InstitutionalNumber: u.InstitutionalNumber, FirstName: u.FirstName, LastName: u.LastName, Roles: roles, IsActive: u.IsActive})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if a.LastName != b.LastName {
+			return a.LastName < b.LastName
+		}
+		if a.FirstName != b.FirstName {
+			return a.FirstName < b.FirstName
+		}
+		return a.InstitutionalNumber < b.InstitutionalNumber
+	})
+	total := len(all)
+	if flt.Offset >= total {
+		return []domain.DirectoryEntry{}, total, nil
+	}
+	end := min(flt.Offset+flt.Limit, total)
+	return all[flt.Offset:end], total, nil
 }

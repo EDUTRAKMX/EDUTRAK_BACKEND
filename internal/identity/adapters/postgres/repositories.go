@@ -47,6 +47,11 @@ func (r *UserRepository) FindByID(ctx context.Context, id uuid.UUID) (*domain.Us
 	return scanUser(r.db.Q(ctx).QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id = $1`, id))
 }
 
+// FindByIDForShare locks the user row in share mode until the transaction ends (see ports.UserRepository).
+func (r *UserRepository) FindByIDForShare(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	return scanUser(r.db.Q(ctx).QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id = $1 FOR SHARE OF u`, id))
+}
+
 // Create inserts the user and its roles. Call it inside a transaction (the
 // application layer does) so a failure cannot leave a user without roles.
 func (r *UserRepository) Create(ctx context.Context, u *domain.User) error {
@@ -87,16 +92,82 @@ func (r *UserRepository) UpdatePassword(ctx context.Context, id uuid.UUID, hash 
 	return nil
 }
 
+// likePattern turns free text into a "contains" pattern, escaping the LIKE wildcards so that a
+// search for "100%" or "a_b" matches literally.
+func likePattern(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(q) + "%"
+}
+
+// ListDirectory implements ports.UserDirectory. A person qualifies when they hold at least one academic
+// role (EXISTS, so a user with several roles appears once); the roles returned are only the academic ones.
+// Everything user-controlled is a bound parameter. Ordering ends in the unique institutional number, so
+// pages are stable. Two statements (the page and the total), no per-row queries.
+func (r *UserRepository) ListDirectory(ctx context.Context, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	academic := make([]string, len(domain.DirectoryRoles))
+	for i, role := range domain.DirectoryRoles {
+		academic[i] = string(role)
+	}
+	wanted := academic
+	if f.Role != nil {
+		wanted = []string{string(*f.Role)}
+	}
+	pattern := ""
+	if f.Query != "" {
+		pattern = likePattern(f.Query)
+	}
+	const where = `
+		WHERE EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id AND r.code = ANY($1))
+		  AND ($2 = 'all' OR u.is_active = ($2 = 'active'))
+		  AND ($3 = '' OR u.institutional_number LIKE $3
+		       OR (u.first_name || ' ' || u.last_name) ILIKE $3
+		       OR (u.last_name || ' ' || u.first_name) ILIKE $3)`
+
+	q := r.db.Q(ctx)
+	var total int
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM users u`+where, wanted, string(f.Status), pattern).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count directory: %w", err)
+	}
+	rows, err := q.Query(ctx, `
+		SELECT u.id, u.institutional_number, u.first_name, u.last_name, u.is_active,
+		       COALESCE((SELECT array_agg(r.code ORDER BY r.id) FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+		                  WHERE ur.user_id = u.id AND r.code = ANY($4)), '{}')
+		  FROM users u`+where+`
+		 ORDER BY u.last_name, u.first_name, u.institutional_number
+		 LIMIT $5 OFFSET $6`, wanted, string(f.Status), pattern, academic, f.Limit, f.Offset)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list directory: %w", err)
+	}
+	defer rows.Close()
+	out := []domain.DirectoryEntry{}
+	for rows.Next() {
+		var e domain.DirectoryEntry
+		var roles []string
+		if err := rows.Scan(&e.ID, &e.InstitutionalNumber, &e.FirstName, &e.LastName, &e.IsActive, &roles); err != nil {
+			return nil, 0, fmt.Errorf("scan directory: %w", err)
+		}
+		e.Roles = make([]domain.Role, len(roles))
+		for i, code := range roles {
+			e.Roles[i] = domain.Role(code)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
 type SessionRepository struct{ db *database.DB }
 
 func NewSessionRepository(db *database.DB) *SessionRepository { return &SessionRepository{db: db} }
 
-const sessionColumns = `id, user_id, refresh_token_hash, COALESCE(user_agent, ''), COALESCE(host(ip_address), ''), created_at, expires_at, revoked_at, COALESCE(revoked_reason, '')`
+const sessionColumns = `id, user_id, refresh_token_hash, COALESCE(user_agent, ''), COALESCE(host(ip_address), ''), created_at, expires_at, absolute_expires_at, revoked_at, COALESCE(revoked_reason, '')`
 
 func scanSession(row pgx.Row) (*domain.Session, error) {
 	var s domain.Session
 	var reason string
-	err := row.Scan(&s.ID, &s.UserID, &s.RefreshTokenHash, &s.UserAgent, &s.IPAddress, &s.CreatedAt, &s.ExpiresAt, &s.RevokedAt, &reason)
+	err := row.Scan(&s.ID, &s.UserID, &s.RefreshTokenHash, &s.UserAgent, &s.IPAddress, &s.CreatedAt, &s.ExpiresAt, &s.AbsoluteExpiresAt, &s.RevokedAt, &reason)
 	s.RevokedReason = domain.RevokeReason(reason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrUnauthenticated
@@ -109,9 +180,9 @@ func scanSession(row pgx.Row) (*domain.Session, error) {
 
 func (r *SessionRepository) Create(ctx context.Context, s *domain.Session) error {
 	_, err := r.db.Q(ctx).Exec(ctx,
-		`INSERT INTO auth_sessions (id, user_id, refresh_token_hash, user_agent, ip_address, created_at, expires_at)
-		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, '')::inet, $6, $7)`,
-		s.ID, s.UserID, s.RefreshTokenHash, truncate(s.UserAgent, 255), s.IPAddress, s.CreatedAt, s.ExpiresAt)
+		`INSERT INTO auth_sessions (id, user_id, refresh_token_hash, user_agent, ip_address, created_at, expires_at, absolute_expires_at)
+		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, '')::inet, $6, $7, $8)`,
+		s.ID, s.UserID, s.RefreshTokenHash, truncate(s.UserAgent, 255), s.IPAddress, s.CreatedAt, s.ExpiresAt, s.AbsoluteExpiresAt)
 	return err
 }
 
@@ -130,6 +201,13 @@ func (r *SessionRepository) Revoke(ctx context.Context, id uuid.UUID, at time.Ti
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func (r *SessionRepository) RevokeSuccessor(ctx context.Context, userID uuid.UUID, rotatedAt, at time.Time, reason domain.RevokeReason) error {
+	_, err := r.db.Q(ctx).Exec(ctx,
+		`UPDATE auth_sessions SET revoked_at = $3, revoked_reason = $4 WHERE user_id = $1 AND created_at = $2 AND revoked_at IS NULL`,
+		userID, rotatedAt, at, string(reason))
+	return err
 }
 
 func (r *SessionRepository) RevokeAllForUser(ctx context.Context, userID uuid.UUID, at time.Time, reason domain.RevokeReason) error {

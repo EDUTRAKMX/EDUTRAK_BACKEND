@@ -4,20 +4,24 @@ El contrato exacto de cada endpoint está en [`api/openapi.yaml`](../api/openapi
 
 ## 1. Conexión
 - **URL base:** la de la API (`http://localhost:8080` en desarrollo). Todo el negocio cuelga de `/api/...`; `GET /healthz` y `GET /readyz` no requieren token.
-- **CORS:** el backend solo responde cabeceras CORS a los orígenes de `CORS_ALLOWED_ORIGINS` (exactos, sin `*`). Para Vite: `CORS_ALLOWED_ORIGINS=http://localhost:5173`. Un origen no listado falla en el navegador con error CORS aunque la petición llegue. Alternativa sin CORS: servir el frontend y `/api` desde el mismo origen con un proxy.
-- **No hay cookies**: la autenticación es `Authorization: Bearer <access_token>`. No uses `credentials: 'include'`.
+- **Mismo origen (recomendado y previsto en producción):** NGINX sirve Angular y reenvía `/api/` a Go; en desarrollo usa el proxy de `ng serve` hacia `http://localhost:8080`. Así no hay CORS.
+- **CORS (solo si Angular y la API están en orígenes distintos):** el backend responde cabeceras CORS únicamente a los orígenes de `CORS_ALLOWED_ORIGINS` (exactos, sin `*`) y concede credenciales solo a los de `AUTH_ALLOWED_ORIGINS`.
+- **Cookies:** la autenticación de las peticiones es `Authorization: Bearer <access_token>` (en memoria). La **única** cookie es el refresh token (`HttpOnly`, no accesible desde JavaScript). Guía completa y vigente para la Fase 9.2: [`ANGULAR_AUTH_INTEGRATION_GUIDE.md`](ANGULAR_AUTH_INTEGRATION_GUIDE.md).
 - **Cuerpos JSON:** envía siempre `Content-Type: application/json`. Otro tipo → 415; JSON mal formado o con campos que el endpoint no define → 400 `invalid_body` (el backend rechaza campos desconocidos: no mandes `student_id`, `recorded_by`, `tutor_id` del actor, etc. donde el token ya identifica a la persona).
 
 ## 2. Sesión
 ```
-POST /api/auth/login   {institutional_number, password}
- → {token_type:"Bearer", access_token, access_expires_at, refresh_token, refresh_expires_at, user:{id, roles[], must_change_password…}}
+POST /api/auth/login   {institutional_number, password}      (+ cabecera X-EduTrak-Client: web)
+ → {token_type:"Bearer", access_token, access_expires_at, session_expires_at, user:{id, roles[], must_change_password…}}
+ + Set-Cookie: __Secure-edutrak_refresh=…; HttpOnly; Secure; SameSite=Strict; Path=/api/auth
 ```
-- **Access token:** corto (15 min por defecto). Envíalo en cada petición. **Refresh token:** de **un solo uso**; `POST /api/auth/refresh {refresh_token}` devuelve un par nuevo y el anterior queda inservible.
-- **Renovación segura:** renueva cuando una petición responda 401 (o poco antes de `access_expires_at`) y **serializa** la renovación (una sola llamada a `/refresh` en vuelo; las demás peticiones esperan su resultado y se reintentan una vez). Dos pestañas que renueven a la vez con el mismo refresh token: el backend tolera el reintento durante 10 s; pasado ese plazo, reutilizar un token ya rotado **revoca todas las sesiones** del usuario (señal de robo). Si `/refresh` responde 401 → pantalla de login.
-- **Dónde guardar tokens:** el refresh token es la credencial valiosa; guárdalo en memoria o almacenamiento del navegador con las precauciones de tu app (ver riesgo XSS), nunca en la URL ni en logs.
+- **Access token:** corto (15 min por defecto), **solo en memoria**. Envíalo en cada petición. **Refresh token:** nunca aparece en el JSON ni es legible desde JavaScript; viaja en la cookie. Es de **un solo uso**: `POST /api/auth/refresh` (sin cuerpo, con `X-EduTrak-Client: web`) devuelve un access token nuevo y rota la cookie.
+- **Renovación segura:** renueva cuando una petición responda 401 (o poco antes de `access_expires_at`) y **serializa** la renovación (una sola llamada a `/refresh` en vuelo por pestaña; coordinación entre pestañas en la guía). Dos refresh simultáneos con la misma cookie: solo uno gana, el otro recibe 401 y debe reintentar con la cookie nueva; pasados 10 s, reutilizar un token ya rotado **revoca todas las sesiones** del usuario (señal de robo). Si `/refresh` responde 401 → pantalla de login.
+- **Recargar la página:** el access token en memoria se pierde; recupera la sesión con `POST /api/auth/refresh`.
+- **Vigencia:** la sesión termina en `session_expires_at` (30 días desde el login, no se renueva) o antes, tras 7 días sin refrescar.
+- **Dónde guardar tokens:** el access token, solo en memoria (nunca `localStorage`/`sessionStorage`); el refresh token no lo guardas tú.
 - **`must_change_password: true`** (cuenta nueva o con reset del ADMIN): solo funcionan `GET /api/auth/me`, `POST /api/auth/logout` y `PATCH /api/auth/password`; el resto responde **403** con código `password_change_required`. Redirige a "cambiar contraseña" (`{current_password, new_password}` ≥ 10 caracteres). Tras cambiarla, las demás sesiones del usuario se cierran y la actual sigue válida.
-- **Logout:** `POST /api/auth/logout` (204) y olvida ambos tokens.
+- **Logout:** `POST /api/auth/logout` (204, solo con la cookie y `X-EduTrak-Client: web`; funciona aunque el access token ya haya expirado) y descarta el access token de memoria. El backend borra la cookie.
 - **Roles** (`user.roles`, puede haber varios): `ADMIN` (solo cuentas), `DIRECTOR`, `TEACHER`, `TUTOR`, `STUDENT`. Úsalos para decidir qué menús mostrar, pero **la autorización real la decide el backend** por rol *y relación* (ser TUTOR no basta: debe ser el tutor de ese grupo ahora). Un 403 en una pantalla "permitida por rol" es normal (p. ej. el tutor anterior tras un cambio de tutor).
 
 ## 3. Errores
@@ -36,7 +40,7 @@ Todos: `{"error":{"code","message","request_id"}}`. Haz la lógica con `code` (e
 | 500 | error interno; mostrar el `request_id` |
 
 ## 4. Convenciones de datos
-- **Listas:** `{"data":[...]}`. Solo seguimientos de Tutoring y alertas de Analytics están paginados (`limit` 1–200, `offset`; la respuesta trae `total`, `limit`, `offset`). El resto devuelve todo lo visible para el rol.
+- **Listas:** `{"data":[...]}`. Solo los seguimientos de Tutoring, las alertas de Analytics y el directorio académico (`GET /api/users`) están paginados (`limit` 1–200, `offset`; la respuesta trae `total`, `limit`, `offset`). El resto devuelve todo lo visible para el rol.
 - **Fechas:** `YYYY-MM-DD` (día en la zona de la institución, `America/Mexico_City` por defecto); instantes en RFC 3339 **UTC** (`2026-02-02T14:00:00Z`): conviértelos a hora local para mostrarlos. `session_date` ya es la fecha local de la clase. No mandes horas del cliente: el servidor usa la suya (puntualidad, vigencia del QR).
 - **Calificaciones:** números con a lo sumo dos decimales (0–100) enviados y recibidos como número JSON (`89.99`). Para mostrar usa `toFixed(2)`. **No calcules promedios** (no hay política institucional). `category` (NA/SA/DE/AU) viene del backend; no la recalcules.
 - **`null` significa "no hay dato", no cero:** `grade: null` = unidad sin capturar; `attendance_pct: null` = sin registros que cuenten; `lates_per_absence: null` = sin sesiones. Pinta un guion, nunca `0`.
@@ -61,6 +65,16 @@ Profesor: tabla `GET /api/teaching-assignments/{id}/grades` (celda por unidad, `
 3. **Descarga de evidencia:** `GET /api/justifications/{id}/evidence/{evidenceId}` exige el `Authorization`, así que **un `<a href>` o `<img src>` no funciona**. Usa `fetch` con el token, toma el `blob()` y ábrelo con `URL.createObjectURL` (o fuerza descarga con el nombre de `original_filename`).
 4. Una aprobación final puede responder 409 `absence_not_eligible` si el profesor ya corrigió la asistencia: refresca la solicitud y la ausencia.
 
+### Contexto académico (periodo del encabezado)
+`GET /api/academic/terms` es **solo DIRECTOR**: no lo uses para mostrar el periodo en el encabezado de los demás roles (daría 403). Usa `GET /api/academic/terms/relevant[?status=active]`, disponible para cualquier rol académico y acotado por relación: el DIRECTOR recibe todos los periodos; un PROFESOR los de los grupos donde imparte; un TUTOR los de los grupos que tutora ahora; un ALUMNO los de sus inscripciones activas (con varios roles, la unión). Responde `{"data":[Term…]}`, más reciente primero; sin relaciones devuelve `{"data":[]}` (no es un error: pinta «Sin periodo asignado»).
+- **El backend permite varios periodos `active` a la vez y nunca elige uno por ti.** Regla propuesta para el cliente: si `data` (con `status=active`) trae un solo periodo, muéstralo; si trae varios, muestra el de `start_date` más reciente cuyo rango contenga hoy y, si ninguno lo contiene, el de `start_date` más reciente, **siempre ofreciendo ver el resto**; si no trae ninguno, muestra el vacío. Es una decisión de presentación, no una regla académica.
+- Es solo lectura: crear, activar, cerrar o leer un periodo por id siguen siendo operaciones del DIRECTOR.
+
+### Directorio académico (selectores del Director)
+`GET /api/users` (**solo DIRECTOR**) lista a las personas con rol `TEACHER`, `TUTOR` o `STUDENT` para elegir tutor, profesor o alumno. Parámetros opcionales: `role` (`TEACHER|TUTOR|STUDENT`), `status` (`active` por defecto, `inactive`, `all`), `q` (texto ≤ 100 caracteres sobre nombre o número institucional; `%` y `_` son literales), `limit` (1–200, 50 por defecto) y `offset`. Cada elemento trae únicamente `id`, `institutional_number`, `first_name`, `last_name`, `roles` (solo roles académicos) e `is_active`; nunca correo, credenciales ni datos de sesión. Orden estable: apellido, nombre, número institucional.
+- Para llenar un selector con pocos candidatos (p. ej. tutores) usa `role=TUTOR&limit=200` y pagina con `offset` mientras `offset + data.length < total`. Para alumnos, prefiere búsqueda (`q`) con paginación en lugar de descargar todo.
+- El DTO de grupo trae `tutor_id` pero **no** el nombre del tutor. Para mostrarlo, resuélvelo con este directorio (`status=all`, porque un tutor dado de baja sigue figurando en grupos antiguos) y guarda el resultado en un caché del cliente.
+
 ### Tutoría
 `GET /api/tutoring/students` (mis alumnos) → `GET /api/tutoring/students/{id}?group_id=` (resumen académico) → `POST /api/tutoring/follow-ups {student_id, group_id, note, followup_date?}`; historial `GET …/students/{id}/follow-ups`. Los seguimientos no se editan ni se borran. Pasa siempre `group_id` si el alumno tiene varios grupos/periodos.
 
@@ -75,8 +89,8 @@ Si el Director cambia el tutor de un grupo o el profesor de una asignación, el 
 
 ## 7. Incompatibilidades y límites conocidos
 - El token de evidencia/QR no puede ir en la URL (por diseño); ver descarga con `fetch`.
-- No hay endpoint de listado de sesiones de asistencia por fecha ni de usuarios; para el selector de alumno/profesor usa las listas de Academic de tu rol.
-- Los listados de Academic no están paginados (devuelven todo lo visible).
+- No hay endpoint de listado de sesiones de asistencia por fecha. Para los selectores del DIRECTOR (tutor, profesor, alumno) usa `GET /api/users`; para el profesor, los alumnos de una asignación salen de `GET /api/academic/teaching-assignments/{id}/students` (cada fila trae el `subject_enrollment_id` que piden asistencia manual y calificaciones).
+- Los listados de Academic no están paginados (devuelven todo lo visible); el directorio de personas (`GET /api/users`) sí.
 - `ADMIN` no ve datos académicos; su UI se limita a alta de usuarios y reseteo de contraseña.
 - El backend no envía notificaciones ni eventos en tiempo real: usa sondeo/recarga donde lo necesites (p. ej. el panel de asistencia del profesor).
 - La validación de red del check-in depende de la configuración `ALLOWED_NETWORKS` del despliegue; en desarrollo se desactiva con `ATTENDANCE_ALLOW_ANY_NETWORK=true`.

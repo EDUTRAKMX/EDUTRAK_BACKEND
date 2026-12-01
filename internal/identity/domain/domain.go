@@ -139,13 +139,18 @@ type Session struct {
 	UserAgent        string
 	IPAddress        string
 	CreatedAt        time.Time
-	ExpiresAt        time.Time
-	RevokedAt        *time.Time
-	RevokedReason    RevokeReason // empty while the session is not revoked
+	// ExpiresAt is the inactivity window: the refresh token stops working at this instant unless it is
+	// rotated first. Every rotation recomputes it, but never beyond AbsoluteExpiresAt.
+	ExpiresAt time.Time
+	// AbsoluteExpiresAt is the hard end of the whole login. It is fixed when the user signs in and copied
+	// unchanged to every rotated successor, so refreshing never extends it.
+	AbsoluteExpiresAt time.Time
+	RevokedAt         *time.Time
+	RevokedReason     RevokeReason // empty while the session is not revoked
 }
 
 func (s *Session) IsActive(now time.Time) bool {
-	return s.RevokedAt == nil && now.Before(s.ExpiresAt)
+	return s.RevokedAt == nil && now.Before(s.ExpiresAt) && now.Before(s.AbsoluteExpiresAt)
 }
 
 // Principal is the authenticated caller attached to a request.

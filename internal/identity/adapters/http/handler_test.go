@@ -21,6 +21,16 @@ type stubService struct {
 	principals map[string]domain.Principal
 	called     []string
 	loginErr   error
+	directory  []domain.DirectoryEntry
+	lastFilter domain.DirectoryFilter
+
+	// Web authentication. loginRes/refreshRes are returned on success; the last token handed to
+	// Refresh/Logout is kept so tests can prove where it came from.
+	loginRes, refreshRes *application.AuthResult
+	refreshErr           error
+	lastRefreshToken     string
+	lastLogoutToken      string
+	logoutTokens         []string
 }
 
 func (s *stubService) Authenticate(_ context.Context, tok string) (domain.Principal, error) {
@@ -31,13 +41,26 @@ func (s *stubService) Authenticate(_ context.Context, tok string) (domain.Princi
 }
 func (s *stubService) Login(context.Context, application.LoginInput) (*application.AuthResult, error) {
 	s.called = append(s.called, "login")
-	return nil, s.loginErr
+	if s.loginErr != nil {
+		return nil, s.loginErr
+	}
+	return s.loginRes, nil
 }
-func (s *stubService) Refresh(context.Context, string, string, string) (*application.AuthResult, error) {
-	return nil, domain.ErrUnauthenticated
+func (s *stubService) Refresh(_ context.Context, token, _, _ string) (*application.AuthResult, error) {
+	s.called = append(s.called, "refresh")
+	s.lastRefreshToken = token
+	if s.refreshErr != nil {
+		return nil, s.refreshErr
+	}
+	if s.refreshRes == nil {
+		return nil, domain.ErrUnauthenticated
+	}
+	return s.refreshRes, nil
 }
-func (s *stubService) Logout(context.Context, domain.Principal) error {
+func (s *stubService) Logout(_ context.Context, token string) error {
 	s.called = append(s.called, "logout")
+	s.lastLogoutToken = token
+	s.logoutTokens = append(s.logoutTokens, token)
 	return nil
 }
 func (s *stubService) Me(_ context.Context, p domain.Principal) (*domain.User, error) {
@@ -56,14 +79,44 @@ func (s *stubService) CreateUser(context.Context, domain.Principal, application.
 	return &domain.User{ID: uuid.New()}, nil
 }
 
+func (s *stubService) ListDirectory(_ context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	s.called = append(s.called, "list_directory")
+	if err := p.RequireAnyRole(domain.RoleDirector); err != nil {
+		return nil, 0, err
+	}
+	f, err := f.Normalize() // the real use case validates here; the stub keeps that observable
+	if err != nil {
+		return nil, 0, err
+	}
+	s.lastFilter = f
+	return s.directory, len(s.directory), nil
+}
+
+const testOrigin = "https://app.example.edu"
+
 func newServer(svc *stubService) http.Handler {
+	return newServerWith(svc, WebConfig{AllowedOrigins: []string{testOrigin}})
+}
+
+func newServerWith(svc *stubService, web WebConfig) http.Handler {
 	mux := http.NewServeMux()
-	NewHandler(svc, nil).Register(mux)
+	NewHandler(svc, nil, web).Register(mux)
 	return httpx.Base(slog.New(slog.NewTextHandler(io.Discard, nil)), mux)
 }
 
+// isCookieEndpoint reports the routes that are CSRF-checked and cookie based.
+func isCookieEndpoint(method, path string) bool {
+	return method == "POST" && (path == "/api/auth/login" || path == "/api/auth/refresh" || path == "/api/auth/logout")
+}
+
+// do sends a request as the web application would: the cookie endpoints get the allowed Origin and the
+// custom header (CSRF tests build their requests by hand instead).
 func do(h http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if isCookieEndpoint(method, path) {
+		req.Header.Set("Origin", testOrigin)
+		req.Header.Set(httpx.WebClientHeader, httpx.WebClientValue)
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -79,7 +132,6 @@ func TestProtectedRoutesRequireValidToken(t *testing.T) {
 
 	routes := []struct{ method, path, body string }{
 		{"GET", "/api/auth/me", ""},
-		{"POST", "/api/auth/logout", ""},
 		{"PATCH", "/api/auth/password", `{"current_password":"a","new_password":"b"}`},
 		{"POST", "/api/admin/users", `{}`},
 		{"PUT", "/api/admin/users/" + target + "/password", `{"temporary_password":"x"}`},
@@ -135,7 +187,6 @@ func TestMustChangePasswordGating(t *testing.T) {
 	for _, rt := range []struct{ m, p, b string }{
 		{"GET", "/api/auth/me", ""},
 		{"PATCH", "/api/auth/password", `{"current_password":"a","new_password":"b"}`},
-		{"POST", "/api/auth/logout", ""},
 	} {
 		if rec := do(h, rt.m, rt.p, "pending", rt.b); rec.Code >= 400 {
 			t.Errorf("%s %s should be allowed, got %d", rt.m, rt.p, rec.Code)

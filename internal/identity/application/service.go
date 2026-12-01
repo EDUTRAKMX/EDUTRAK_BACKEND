@@ -16,16 +16,21 @@ import (
 )
 
 type Deps struct {
-	Users      ports.UserRepository
-	Sessions   ports.SessionRepository
-	Hasher     ports.PasswordHasher
-	Tokens     ports.TokenService
-	Clock      ports.Clock
-	Audit      ports.AuditRecorder
-	Tx         ports.Transactor
-	Limiter    ports.LoginLimiter
-	NewID      func() uuid.UUID
+	Users     ports.UserRepository
+	Directory ports.UserDirectory
+	Sessions  ports.SessionRepository
+	Hasher    ports.PasswordHasher
+	Tokens    ports.TokenService
+	Clock     ports.Clock
+	Audit     ports.AuditRecorder
+	Tx        ports.Transactor
+	Limiter   ports.LoginLimiter
+	NewID     func() uuid.UUID
+	// RefreshTTL is the inactivity window: how long a refresh token lives if it is not used.
 	RefreshTTL time.Duration
+	// SessionAbsoluteTTL is the hard cap on a whole login, counted from the sign-in. Refreshing never
+	// extends it. Zero means DefaultSessionAbsoluteTTL.
+	SessionAbsoluteTTL time.Duration
 	// ReuseGrace is how long after a rotation the old refresh token is treated
 	// as a benign retry/race (plain 401) rather than as a replay. Zero means
 	// DefaultReuseGrace.
@@ -35,6 +40,9 @@ type Deps struct {
 // DefaultReuseGrace covers a client that fires two refreshes at once (two tabs,
 // a network retry) without punishing it as if the token had been stolen.
 const DefaultReuseGrace = 10 * time.Second
+
+// DefaultSessionAbsoluteTTL is the maximum life of a login when none is configured.
+const DefaultSessionAbsoluteTTL = 30 * 24 * time.Hour
 
 type Service struct {
 	Deps
@@ -46,8 +54,17 @@ func NewService(d Deps) (*Service, error) {
 	if d.Limiter == nil {
 		return nil, errors.New("identity: login limiter is required")
 	}
+	if d.Directory == nil {
+		return nil, errors.New("identity: user directory is required")
+	}
 	if d.ReuseGrace == 0 {
 		d.ReuseGrace = DefaultReuseGrace
+	}
+	if d.SessionAbsoluteTTL == 0 {
+		d.SessionAbsoluteTTL = DefaultSessionAbsoluteTTL
+	}
+	if d.SessionAbsoluteTTL < 0 || d.RefreshTTL <= 0 {
+		return nil, errors.New("identity: session lifetimes must be positive")
 	}
 	var junk [16]byte
 	if _, err := rand.Read(junk[:]); err != nil {
@@ -60,12 +77,17 @@ func NewService(d Deps) (*Service, error) {
 	return &Service{Deps: d, dummyHash: dummy}, nil
 }
 
-// AuthResult is returned by Login and Refresh.
+// AuthResult is returned by Login and Refresh. RefreshToken is for the transport adapter to deliver
+// (the web adapter puts it in an HttpOnly cookie); it must never be serialized into a JSON body.
 type AuthResult struct {
-	AccessToken      string
-	AccessExpiresAt  time.Time
-	RefreshToken     string
+	AccessToken     string
+	AccessExpiresAt time.Time
+	RefreshToken    string
+	// RefreshExpiresAt is when the refresh token stops working: the earlier of the inactivity window
+	// and SessionExpiresAt.
 	RefreshExpiresAt time.Time
+	// SessionExpiresAt is the absolute end of the login; it does not move when the token is rotated.
+	SessionExpiresAt time.Time
 	User             *domain.User
 }
 
@@ -125,23 +147,30 @@ func (s *Service) attemptLogin(ctx context.Context, in LoginInput) (*AuthResult,
 	if !user.IsActive {
 		return nil, domain.ErrAccountInactive
 	}
-	return s.startSession(ctx, user, in.UserAgent, in.IPAddress)
+	now := s.Clock.Now()
+	return s.startSession(ctx, user, in.UserAgent, in.IPAddress, now, now.Add(s.SessionAbsoluteTTL))
 }
 
-func (s *Service) startSession(ctx context.Context, user *domain.User, userAgent, ip string) (*AuthResult, error) {
-	now := s.Clock.Now()
+// startSession creates a session that ends no later than absolute. A new login passes now plus the
+// absolute TTL; a rotation passes the predecessor's AbsoluteExpiresAt so the cap never moves.
+func (s *Service) startSession(ctx context.Context, user *domain.User, userAgent, ip string, now, absolute time.Time) (*AuthResult, error) {
+	expires := now.Add(s.RefreshTTL)
+	if expires.After(absolute) {
+		expires = absolute
+	}
 	refresh, refreshHash, err := s.Tokens.NewRefreshToken()
 	if err != nil {
 		return nil, fmt.Errorf("refresh token: %w", err)
 	}
 	sess := &domain.Session{
-		ID:               s.NewID(),
-		UserID:           user.ID,
-		RefreshTokenHash: refreshHash,
-		UserAgent:        userAgent,
-		IPAddress:        ip,
-		CreatedAt:        now,
-		ExpiresAt:        now.Add(s.RefreshTTL),
+		ID:                s.NewID(),
+		UserID:            user.ID,
+		RefreshTokenHash:  refreshHash,
+		UserAgent:         userAgent,
+		IPAddress:         ip,
+		CreatedAt:         now,
+		ExpiresAt:         expires,
+		AbsoluteExpiresAt: absolute,
 	}
 	if err := s.Sessions.Create(ctx, sess); err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
@@ -152,7 +181,7 @@ func (s *Service) startSession(ctx context.Context, user *domain.User, userAgent
 	}
 	return &AuthResult{
 		AccessToken: access, AccessExpiresAt: accessExp,
-		RefreshToken: refresh, RefreshExpiresAt: sess.ExpiresAt,
+		RefreshToken: refresh, RefreshExpiresAt: sess.ExpiresAt, SessionExpiresAt: sess.AbsoluteExpiresAt,
 		User: user,
 	}, nil
 }
@@ -230,6 +259,19 @@ func (s *Service) Refresh(ctx context.Context, refreshToken, userAgent, ip strin
 
 	var res *AuthResult
 	err = s.Tx.WithinTx(ctx, func(ctx context.Context) error {
+		// Lock the account first (same order as ChangePassword/ResetPassword: user row, then sessions) and
+		// re-check it under the lock, so a concurrent password change or reset cannot miss the successor.
+		locked, err := s.Users.FindByIDForShare(ctx, sess.UserID)
+		if errors.Is(err, domain.ErrUserNotFound) {
+			return domain.ErrUnauthenticated
+		}
+		if err != nil {
+			return fmt.Errorf("lock user: %w", err)
+		}
+		if !locked.IsActive {
+			return domain.ErrUnauthenticated
+		}
+		user = locked
 		revoked, err := s.Sessions.Revoke(ctx, sess.ID, now, domain.RevokeRotated)
 		if err != nil {
 			return fmt.Errorf("revoke session: %w", err)
@@ -237,7 +279,7 @@ func (s *Service) Refresh(ctx context.Context, refreshToken, userAgent, ip strin
 		if !revoked { // lost a race with a concurrent refresh
 			return domain.ErrUnauthenticated
 		}
-		res, err = s.startSession(ctx, user, userAgent, ip)
+		res, err = s.startSession(ctx, user, userAgent, ip, now, sess.AbsoluteExpiresAt)
 		return err
 	})
 	if err != nil {
@@ -266,19 +308,60 @@ func (s *Service) handleRevokedRefresh(ctx context.Context, sess *domain.Session
 	return domain.ErrUnauthenticated
 }
 
-// Logout revokes the caller's session. It is idempotent: logging out an
-// already-ended session succeeds without writing a second audit row.
-func (s *Service) Logout(ctx context.Context, p domain.Principal) error {
+// Logout ends the session that owns refreshToken. The refresh token is the only thing that selects the
+// session, so nobody can revoke a session they do not hold the secret of, and it works with an expired
+// access token. It is idempotent and says nothing about why it did nothing: an empty, unknown, already
+// revoked or expired token all succeed without effect (and without a second audit row). A revoked
+// session is never touched again, so a stale token cannot cascade into other sessions.
+//
+// Because Authenticate re-reads the session on every request, the access token issued for the session
+// stops working immediately, not at its own expiry.
+func (s *Service) Logout(ctx context.Context, refreshToken string) error {
+	if refreshToken == "" {
+		return nil
+	}
+	sess, err := s.Sessions.FindByRefreshTokenHash(ctx, s.Tokens.HashRefreshToken(refreshToken))
+	if errors.Is(err, domain.ErrUnauthenticated) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("find session: %w", err)
+	}
 	now := s.Clock.Now()
+	if sess.RevokedAt != nil {
+		// The token was rotated a moment ago: this logout raced with a refresh (two tabs, or a refresh whose
+		// answer is still in flight). The logout must still win, so the session that rotation created is
+		// closed too. This uses the existing reuse grace and nothing more: a token rotated longer ago, or
+		// revoked for any other reason, changes nothing (a stale token must not end a live login).
+		if sess.RevokedReason == domain.RevokeRotated && now.Sub(*sess.RevokedAt) <= s.ReuseGrace {
+			return s.Tx.WithinTx(ctx, func(ctx context.Context) error {
+				return s.Sessions.RevokeSuccessor(ctx, sess.UserID, *sess.RevokedAt, now, domain.RevokeLogout)
+			})
+		}
+		return nil
+	}
 	return s.Tx.WithinTx(ctx, func(ctx context.Context) error {
-		revoked, err := s.Sessions.Revoke(ctx, p.SessionID, now, domain.RevokeLogout)
+		revoked, err := s.Sessions.Revoke(ctx, sess.ID, now, domain.RevokeLogout)
 		if err != nil {
 			return fmt.Errorf("revoke session: %w", err)
 		}
 		if !revoked {
+			// A concurrent refresh or logout got there first. If it was a refresh, it has just committed a
+			// successor that this logout must close as well; re-read to see what really happened.
+			now2 := s.Clock.Now()
+			cur, err := s.Sessions.FindByRefreshTokenHash(ctx, s.Tokens.HashRefreshToken(refreshToken))
+			if err != nil {
+				if errors.Is(err, domain.ErrUnauthenticated) {
+					return nil
+				}
+				return fmt.Errorf("find session: %w", err)
+			}
+			if cur.RevokedAt != nil && cur.RevokedReason == domain.RevokeRotated && now2.Sub(*cur.RevokedAt) <= s.ReuseGrace {
+				return s.Sessions.RevokeSuccessor(ctx, cur.UserID, *cur.RevokedAt, now2, domain.RevokeLogout)
+			}
 			return nil
 		}
-		return s.record(ctx, &p.UserID, "identity.logout", p.UserID, map[string]any{"session_id": p.SessionID.String()})
+		return s.record(ctx, &sess.UserID, "identity.logout", sess.UserID, map[string]any{"session_id": sess.ID.String()})
 	})
 }
 
@@ -444,4 +527,18 @@ func dedupeRoles(in []domain.Role) []domain.Role {
 		}
 	}
 	return out
+}
+
+// ListDirectory returns the academic directory (teachers, tutors, students) for the DIRECTOR's
+// assignment and enrollment screens. DIRECTOR only: ADMIN manages accounts but does not browse people,
+// and no other role gets a directory. The filter is validated here, so the adapter only runs queries.
+func (s *Service) ListDirectory(ctx context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error) {
+	if err := p.RequireAnyRole(domain.RoleDirector); err != nil {
+		return nil, 0, err
+	}
+	f, err := f.Normalize()
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.Directory.ListDirectory(ctx, f)
 }

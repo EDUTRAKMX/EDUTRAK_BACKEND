@@ -6,7 +6,10 @@ info:
     REST API of the EDUTRAK academic follow-up platform (modular monolith in Go + PostgreSQL).
 
     **Conventions**
-    - Authentication: `Authorization: Bearer <access_token>` (JWT, short lived). Renew with `POST /api/auth/refresh`.
+    - Authentication: `Authorization: Bearer <access_token>` (JWT, short lived, kept in memory by the web client).
+      The long-lived credential is the **refresh token**, which only ever travels in the `HttpOnly` cookie
+      `__Secure-edutrak_refresh` (never in a JSON body). Renew the access token with `POST /api/auth/refresh`.
+      `login`, `refresh` and `logout` are the cookie endpoints: they require the CSRF headers described on them.
     - Authorization is **role + relationship with the resource**, evaluated on every call. ADMIN manages accounts only
       and never gets academic records (403).
     - Errors always look like `{"error":{"code","message","request_id"}}`. Status mapping: 400 `invalid_body`,
@@ -16,13 +19,15 @@ info:
       404 `not_found` and a wrong method 405 `method_not_allowed`, also as JSON.
     - JSON bodies reject unknown fields (400) and must be `application/json` (415 otherwise; a missing Content-Type is
       treated as JSON); the limit is 1 MiB (413).
-    - Lists answer `{"data":[...]}`; only Tutoring follow-ups and Analytics alerts are paginated
-      (`limit` 1-200, `offset` >= 0 and `total` in the answer).
+    - Lists answer `{"data":[...]}`; only Tutoring follow-ups, Analytics alerts and the academic directory
+      (`GET /api/users`) are paginated (`limit` 1-200, `offset` >= 0 and `total` in the answer).
     - Dates are `YYYY-MM-DD` (institution time zone, `INSTITUTION_TIMEZONE`, default `America/Mexico_City`);
       instants are RFC 3339 in UTC.
     - Grades are exact numbers with at most two decimals (0-100).
 
-    **Cross-origin browsers**: allowed origins are configured with `CORS_ALLOWED_ORIGINS` (exact origins, never `*`).
+    **Cross-origin browsers**: allowed origins are configured with `CORS_ALLOWED_ORIGINS` (exact origins, never `*`);
+    credentials (cookies) are granted only to the origins in `AUTH_ALLOWED_ORIGINS`. In production Angular and the API
+    share one origin behind NGINX and CORS stays empty.
     Every response carries `X-Request-Id`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
     Thresholds used by Analytics alerts are MVP technical proposals, not institutional rules.
@@ -82,9 +87,19 @@ paths:
       tags: [Identity]
       summary: Log in
       description: |
-        Public. Rate limited per account+IP and per IP (429 with `Retry-After`). A wrong password and an unknown
-        account answer exactly the same 401. A disabled account answers 401 too.
+        Public, but **CSRF protected** (see `Origin` and `X-EduTrak-Client` below). Rate limited per account+IP and per
+        IP (429 with `Retry-After`). A wrong password and an unknown account answer exactly the same 401. A disabled
+        account that presents the correct password answers 403 `account_inactive` (a wrong password still gives the
+        generic 401, so the state of an account is only revealed to someone who knows its password).
+
+        On success the access token is in the JSON body and the refresh token is set as the `HttpOnly` cookie
+        `__Secure-edutrak_refresh` (`Secure; SameSite=Strict; Path=/api/auth`, no `Domain`; it lives until the end of the
+        session, never longer). The refresh token is **never** part of the JSON. The body is always `application/json`.
+        `session_expires_at` is the absolute end of the login: refreshing never moves it.
       security: []
+      parameters:
+        - $ref: '#/components/parameters/OriginHeader'
+        - $ref: '#/components/parameters/WebClientHeader'
       requestBody:
         required: true
         content:
@@ -93,48 +108,76 @@ paths:
             example: {institutional_number: '40000001', password: 'student-passphrase-123'}
       responses:
         '200':
-          description: Session created
+          description: Session created; the refresh cookie is set
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/AuthResult'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: |
+            `csrf_origin_rejected` / `csrf_header_required` (CSRF check failed, nothing was read) or `account_inactive`
+            (correct password but the account is disabled).
+          content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
         '415': {$ref: '#/components/responses/UnsupportedMedia'}
         '429': {$ref: '#/components/responses/RateLimited'}
   /api/auth/refresh:
     post:
       tags: [Identity]
-      summary: Rotate the refresh token
+      summary: Rotate the refresh token and get a new access token
       description: |
-        Public (the refresh token is the credential). Each refresh token works once: the answer carries a new pair.
-        A revoked token is always 401. Reusing an already rotated token after the 10 s grace revokes the user's active
-        sessions (`REUSE_DETECTED`).
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [refresh_token]
-              properties: {refresh_token: {type: string}}
+        The credential is the refresh **cookie**; the request has no body and a token in a body, query string or header
+        is ignored. **CSRF protected** (see `Origin` and `X-EduTrak-Client` below).
+
+        Each refresh token works once: the answer sets a new cookie and carries a new access token. The session ends at
+        the earlier of the inactivity window (`REFRESH_TOKEN_TTL`, default 7 days, renewed by every refresh) and the
+        absolute limit (`SESSION_ABSOLUTE_TTL`, default and maximum 30 days, from the login, never renewed). A missing, unknown,
+        revoked, expired or inactive-user case is always the same 401 and **leaves the cookie untouched** (a concurrent
+        tab may have just rotated it). Reusing an already rotated token more than 10 s after the rotation revokes the
+        user's active sessions (`REUSE_DETECTED`); inside those 10 s it is a plain 401 (concurrent or retried refresh).
+        The returned `user` carries the current roles and `must_change_password` (a pending change is never skipped).
+      security:
+        - refreshCookie: []
+      parameters:
+        - $ref: '#/components/parameters/OriginHeader'
+        - $ref: '#/components/parameters/WebClientHeader'
       responses:
         '200':
-          description: New token pair
+          description: New access token; the refresh cookie is replaced
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/AuthResult'}
-        '400': {$ref: '#/components/responses/BadRequest'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '401': {$ref: '#/components/responses/UnauthorizedNoBearer'}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
   /api/auth/logout:
     post:
       tags: [Identity]
-      summary: Log out (revokes the current session)
-      description: Allowed even while `must_change_password` is true.
+      summary: Log out (revokes the session of the refresh cookie)
+      description: |
+        Identified **only** by the refresh cookie, so it works with an expired access token and cannot revoke anybody
+        else's session. No `Authorization` header is needed (and one is ignored). **CSRF protected**.
+
+        Always answers 204 and deletes the cookie (same name and path it was created with), whether the session was
+        live, already revoked, expired or the cookie was missing or invalid: nothing is revealed and repeating it is
+        harmless. A live session is revoked (reason `LOGOUT`, audited once); a token rotated at most 10 s ago also closes the
+        session that rotation created (a logout racing with a refresh never leaves a live session); every access token of that session stops
+        working at once because each request re-reads the session. Other sessions of the user are untouched.
+        Allowed even while `must_change_password` is true.
+      security:
+        - refreshCookie: []
+      parameters:
+        - $ref: '#/components/parameters/OriginHeader'
+        - $ref: '#/components/parameters/WebClientHeader'
       responses:
-        '204': {description: Session revoked}
-        '401': {$ref: '#/components/responses/Unauthorized'}
+        '204':
+          description: Done; the refresh cookie is deleted (`Max-Age=0`)
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/ClearRefreshCookie'}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
   /api/auth/me:
     get:
       tags: [Identity]
@@ -218,6 +261,55 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+  /api/users:
+    get:
+      tags: [Identity]
+      summary: Academic directory (teachers, tutors, students)
+      description: |
+        **DIRECTOR only** (ADMIN, TEACHER, TUTOR and STUDENT get 403): the people a director picks from when
+        assigning a tutor or a teacher or enrolling a student. Only accounts holding at least one of the
+        roles TEACHER, TUTOR or STUDENT are listed, each once; the `roles` returned are only those academic
+        roles (ADMIN or DIRECTOR membership is never disclosed). No e-mail, credentials, sessions or security
+        state are ever returned. Ordered by last name, first name and institutional number (the order follows
+        the database collation, but it is always deterministic), so paging is stable. `total` counts the
+        matches before paging; an offset past the end is an empty page, not an error.
+      parameters:
+        - name: role
+          in: query
+          description: Keep people holding this role (they may hold others too).
+          schema: {type: string, enum: [TEACHER, TUTOR, STUDENT]}
+        - name: status
+          in: query
+          description: Account state. Defaults to `active`; use `all` to resolve the name of a deactivated person.
+          schema: {type: string, enum: [active, inactive, all], default: active}
+        - name: q
+          in: query
+          description: Case-insensitive text matched against the name (first + last or last + first) or the institutional number. Up to 100 characters; `%` and `_` are literal.
+          schema: {type: string, maxLength: 100}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Offset'}
+      responses:
+        '200':
+          description: A page of the directory
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, total, limit, offset]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/DirectoryEntry'}}
+                  total: {type: integer, minimum: 0}
+                  limit: {type: integer}
+                  offset: {type: integer}
+              example:
+                data:
+                  - {id: 00000000-0000-4000-8000-000000000031, institutional_number: '30000001', first_name: Docente, last_name: Ficticio, roles: [TEACHER], is_active: true}
+                total: 1
+                limit: 50
+                offset: 0
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '422': {$ref: '#/components/responses/Unprocessable'}
 
   # ------------------------------------------------------------------ Academic
@@ -445,6 +537,40 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+  /api/academic/terms/relevant:
+    get:
+      tags: [Academic]
+      summary: Terms in the caller's academic context (read-only)
+      description: |
+        **Any academic role** (DIRECTOR, TEACHER, TUTOR, STUDENT; an account that is only ADMIN gets 403).
+        The DIRECTOR gets every term. A TEACHER gets the terms of the groups they teach in, a TUTOR those of the
+        groups they tutor now, a STUDENT those of the groups where they are actively enrolled (a user with several
+        roles gets the union, each term once). A user with no relations gets `{"data":[]}`. It is meant for
+        showing the academic context (for example the term in the top bar); it grants nothing else: creating,
+        activating, closing or reading terms by id remain DIRECTOR operations.
+
+        The backend allows several terms to be `active` at once and never picks one for you: when more than one
+        comes back, the client decides what to show. Newest first (`start_date` descending, then name).
+      parameters:
+        - name: status
+          in: query
+          schema: {type: string, enum: [draft, active, closed]}
+      responses:
+        '200':
+          description: Terms
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/Term'}}
+              example:
+                data:
+                  - {id: 00000000-0000-4000-8000-000000000041, name: 2026-1, start_date: '2026-01-05', end_date: '2026-04-30', status: active}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '422': {$ref: '#/components/responses/Unprocessable'}
   /api/academic/terms/{id}:
     get:
@@ -1609,7 +1735,44 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Access token from `/api/auth/login` or `/api/auth/refresh`.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: __Secure-edutrak_refresh
+      description: |
+        Opaque refresh token in an `HttpOnly; Secure; SameSite=Strict; Path=/api/auth` cookie, set by login/refresh and
+        sent by the browser automatically (the client must enable credentials). Only `/api/auth/refresh` and
+        `/api/auth/logout` read it. Plain-http local development may use the explicit
+        `AUTH_COOKIE_INSECURE_DEV=true` mode, where the cookie is named `edutrak_refresh` and is not `Secure`; that mode
+        is rejected outside `APP_ENV=development`.
+  headers:
+    SetRefreshCookie:
+      description: |
+        `__Secure-edutrak_refresh=<opaque>; Path=/api/auth; Expires=<end of the session>; Max-Age=<seconds>; HttpOnly;
+        Secure; SameSite=Strict` (no `Domain`). The value is never repeated in the body.
+      schema: {type: string}
+    ClearRefreshCookie:
+      description: '`__Secure-edutrak_refresh=; Path=/api/auth; Max-Age=0; Expires=<epoch>; HttpOnly; Secure; SameSite=Strict`'
+      schema: {type: string}
   parameters:
+    OriginHeader:
+      name: Origin
+      in: header
+      required: true
+      description: |
+        Added by the browser. Must be exactly one of the configured `AUTH_ALLOWED_ORIGINS` (scheme, host and port,
+        compared byte for byte). A missing header, `null`, a repeated header or any other value answers 403
+        `csrf_origin_rejected` before anything is read or changed.
+      schema: {type: string, example: 'https://app.example.edu'}
+    WebClientHeader:
+      name: X-EduTrak-Client
+      in: header
+      required: true
+      description: |
+        Must be exactly `web` (once). It is a CSRF defence, **not a secret**: a page of another site cannot add a custom
+        header to a cross-origin request without a CORS preflight, which is only granted to the configured origins.
+        Missing or different answers 403 `csrf_header_required`.
+      schema: {type: string, enum: [web]}
     Id:
       name: id
       in: path
@@ -1632,6 +1795,14 @@ components:
       description: Missing, invalid, expired or revoked token
       headers:
         WWW-Authenticate: {schema: {type: string, example: Bearer}}
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    UnauthorizedNoBearer:
+      description: No usable refresh cookie (missing, unknown, revoked, expired by inactivity or by the absolute limit, or the account is disabled). The cookie is not modified.
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    CsrfRejected:
+      description: |
+        CSRF check failed: `csrf_origin_rejected` (Origin missing, `null`, repeated or not allowed) or
+        `csrf_header_required` (`X-EduTrak-Client: web` missing or different). No state was read or changed.
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Forbidden:
       description: Authenticated but not allowed (role or relationship), or `password_change_required`
@@ -1731,14 +1902,32 @@ components:
         last_name: {type: string}
         roles: {type: array, items: {$ref: '#/components/schemas/Role'}}
         must_change_password: {type: boolean}
-    AuthResult:
+    DirectoryEntry:
+      description: A person of the academic directory. Deliberately narrower than `User`.
       type: object
+      required: [id, institutional_number, first_name, last_name, roles, is_active]
+      properties:
+        id: {type: string, format: uuid}
+        institutional_number: {type: string}
+        first_name: {type: string}
+        last_name: {type: string}
+        roles:
+          type: array
+          description: Only the academic roles of the person (never ADMIN or DIRECTOR).
+          items: {type: string, enum: [TEACHER, TUTOR, STUDENT]}
+        is_active: {type: boolean}
+    AuthResult:
+      description: Returned by login and refresh. It never contains the refresh token (that is the cookie).
+      type: object
+      required: [token_type, access_token, access_expires_at, session_expires_at, user]
       properties:
         token_type: {type: string, enum: [Bearer]}
-        access_token: {type: string}
+        access_token: {type: string, description: Short-lived JWT; keep it in memory only.}
         access_expires_at: {type: string, format: date-time}
-        refresh_token: {type: string}
-        refresh_expires_at: {type: string, format: date-time}
+        session_expires_at:
+          type: string
+          format: date-time
+          description: Absolute end of the login (from the sign-in); refreshing does not move it.
         user: {$ref: '#/components/schemas/User'}
     CreateUserRequest:
       type: object
