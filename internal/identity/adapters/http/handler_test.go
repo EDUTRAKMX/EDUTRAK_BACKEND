@@ -18,11 +18,12 @@ import (
 // stubService implements Service; only Authenticate and the calls recorded in
 // `called` carry behaviour, which is all the HTTP layer needs to be tested.
 type stubService struct {
-	principals map[string]domain.Principal
-	called     []string
-	loginErr   error
-	directory  []domain.DirectoryEntry
-	lastFilter domain.DirectoryFilter
+	SecurityService // MFA/sessions/recovery are exercised in security_handler_test.go
+	principals      map[string]domain.Principal
+	called          []string
+	loginErr        error
+	directory       []domain.DirectoryEntry
+	lastFilter      domain.DirectoryFilter
 
 	// Web authentication. loginRes/refreshRes are returned on success; the last token handed to
 	// Refresh/Logout is kept so tests can prove where it came from.

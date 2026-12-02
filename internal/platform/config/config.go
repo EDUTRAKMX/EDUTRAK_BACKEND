@@ -4,6 +4,7 @@ package config
 
 import (
 	"bufio"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -65,7 +66,36 @@ type Config struct {
 	LoginMaxFailuresPerAccount int // failures per (account, client IP) per window
 	LoginMaxFailuresPerIP      int // failures per client IP per window
 	LoginRateWindow            time.Duration
+
+	// DataEncryptionKey (DATA_ENCRYPTION_KEY, Base64 of 32 random bytes) encrypts TOTP secrets and recovery
+	// phones at rest and keys the hashing of one-time codes. Required in production. Empty in development
+	// switches MFA and recovery off. Losing it makes every enrolled authenticator unusable: back it up.
+	DataEncryptionKey []byte
+	// MFARequiredRoles are the roles that must enrol TOTP before using the API (MFA_REQUIRED_ROLES).
+	MFARequiredRoles []string
+	MFAChallengeTTL  time.Duration
+
+	// Recovery delivery. A channel is offered only when its provider is configured.
+	SMTP                  SMTPConfig
+	Twilio                TwilioConfig
+	RecoveryDevConsole    bool // development only: print codes to the log instead of delivering them
+	RecoveryMaxPerAccount int  // recovery requests per account per window (counted whether or not it exists)
+	RecoveryMaxPerIP      int
+	RecoveryRateWindow    time.Duration
 }
+
+type SMTPConfig struct {
+	Host, Username, Password, From, TLS string
+	Port                                int
+}
+
+func (c SMTPConfig) Enabled() bool { return c.Host != "" }
+
+type TwilioConfig struct {
+	AccountSID, AuthUser, AuthToken, From, MessagingServiceSID string
+}
+
+func (c TwilioConfig) Enabled() bool { return c.AccountSID != "" && c.AuthToken != "" }
 
 const minJWTSecretBytes = 32
 
@@ -192,6 +222,79 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.LoginMaxFailuresPerIP = positiveInt("LOGIN_MAX_FAILURES_PER_IP", "150")
 	cfg.LoginRateWindow = dur("LOGIN_RATE_WINDOW", "15m")
 
+	if key := strings.TrimSpace(getenv("DATA_ENCRYPTION_KEY")); key != "" {
+		k, err := base64KeyDecode(key)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("DATA_ENCRYPTION_KEY: %w", err))
+		}
+		cfg.DataEncryptionKey = k
+	} else if cfg.Env == EnvProduction {
+		errs = append(errs, errors.New("DATA_ENCRYPTION_KEY is required when APP_ENV=production (openssl rand -base64 32)"))
+	}
+	for _, r := range strings.Split(getenv("MFA_REQUIRED_ROLES"), ",") {
+		if r = strings.ToUpper(strings.TrimSpace(r)); r == "" {
+			continue
+		}
+		switch r {
+		case "ADMIN", "DIRECTOR", "TEACHER", "TUTOR", "STUDENT":
+			cfg.MFARequiredRoles = append(cfg.MFARequiredRoles, r)
+		default:
+			errs = append(errs, fmt.Errorf("MFA_REQUIRED_ROLES: unknown role %q", r))
+		}
+	}
+	if len(cfg.MFARequiredRoles) > 0 && len(cfg.DataEncryptionKey) == 0 {
+		errs = append(errs, errors.New("MFA_REQUIRED_ROLES needs DATA_ENCRYPTION_KEY"))
+	}
+	cfg.MFAChallengeTTL = dur("MFA_CHALLENGE_TTL", "5m")
+	if cfg.MFAChallengeTTL > 15*time.Minute {
+		errs = append(errs, errors.New("MFA_CHALLENGE_TTL must be at most 15m"))
+	}
+
+	cfg.SMTP = SMTPConfig{
+		Host: opt("SMTP_HOST", ""), Username: opt("SMTP_USERNAME", ""), Password: getenv("SMTP_PASSWORD"),
+		From: opt("SMTP_FROM", ""), TLS: strings.ToLower(opt("SMTP_TLS", "starttls")),
+	}
+	if cfg.SMTP.Enabled() {
+		port, err := strconv.Atoi(opt("SMTP_PORT", "587"))
+		if err != nil || port < 1 || port > 65535 {
+			errs = append(errs, errors.New("SMTP_PORT must be a valid port"))
+		}
+		cfg.SMTP.Port = port
+		if cfg.SMTP.From == "" {
+			errs = append(errs, errors.New("SMTP_FROM is required when SMTP_HOST is set"))
+		}
+		switch cfg.SMTP.TLS {
+		case "starttls", "implicit":
+		case "none":
+			if cfg.Env == EnvProduction {
+				errs = append(errs, errors.New("SMTP_TLS=none is not allowed when APP_ENV=production"))
+			}
+		default:
+			errs = append(errs, errors.New("SMTP_TLS must be starttls, implicit or none"))
+		}
+	}
+	cfg.Twilio = TwilioConfig{
+		AccountSID: opt("TWILIO_ACCOUNT_SID", ""), AuthUser: opt("TWILIO_AUTH_USER", opt("TWILIO_ACCOUNT_SID", "")),
+		AuthToken: getenv("TWILIO_AUTH_TOKEN"), From: opt("TWILIO_FROM", ""), MessagingServiceSID: opt("TWILIO_MESSAGING_SERVICE_SID", ""),
+	}
+	if cfg.Twilio.AccountSID != "" && (cfg.Twilio.AuthToken == "" || (cfg.Twilio.From == "" && cfg.Twilio.MessagingServiceSID == "")) {
+		errs = append(errs, errors.New("TWILIO_ACCOUNT_SID needs TWILIO_AUTH_TOKEN and TWILIO_FROM (or TWILIO_MESSAGING_SERVICE_SID)"))
+	}
+	console, err := strconv.ParseBool(opt("RECOVERY_DEV_CONSOLE", "false"))
+	if err != nil {
+		errs = append(errs, errors.New("RECOVERY_DEV_CONSOLE must be true or false"))
+	}
+	cfg.RecoveryDevConsole = console
+	if console && cfg.Env != EnvDevelopment {
+		errs = append(errs, errors.New("RECOVERY_DEV_CONSOLE is only allowed when APP_ENV=development"))
+	}
+	if (cfg.SMTP.Enabled() || cfg.Twilio.Enabled() || console) && len(cfg.DataEncryptionKey) == 0 {
+		errs = append(errs, errors.New("password recovery needs DATA_ENCRYPTION_KEY"))
+	}
+	cfg.RecoveryMaxPerAccount = positiveInt("RECOVERY_MAX_REQUESTS_PER_ACCOUNT", "5")
+	cfg.RecoveryMaxPerIP = positiveInt("RECOVERY_MAX_REQUESTS_PER_IP", "100")
+	cfg.RecoveryRateWindow = dur("RECOVERY_RATE_WINDOW", "1h")
+
 	required, err := strconv.ParseBool(opt("JUSTIFICATION_EVIDENCE_REQUIRED", "false"))
 	if err != nil {
 		errs = append(errs, errors.New("JUSTIFICATION_EVIDENCE_REQUIRED must be true or false"))
@@ -270,6 +373,18 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("invalid configuration: %w", errors.Join(errs...))
 	}
 	return cfg, nil
+}
+
+func base64KeyDecode(s string) ([]byte, error) {
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil {
+			if len(b) != 32 {
+				return nil, fmt.Errorf("must decode to exactly 32 bytes (got %d)", len(b))
+			}
+			return b, nil
+		}
+	}
+	return nil, errors.New("must be Base64 (openssl rand -base64 32)")
 }
 
 // isPlaceholderSecret detects the documentation values shipped in .env.example.

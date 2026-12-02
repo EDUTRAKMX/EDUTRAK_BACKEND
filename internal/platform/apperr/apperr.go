@@ -18,6 +18,7 @@ const (
 	KindRateLimited
 	KindPayloadTooLarge  // 413
 	KindUnsupportedMedia // 415
+	KindUnavailable      // 503: a configured-out or failing external dependency
 )
 
 // Error is an expected (non-infrastructure) failure. Code is a stable,

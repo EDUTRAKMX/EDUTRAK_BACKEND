@@ -54,6 +54,9 @@ func (f *fakeUsers) FindByID(_ context.Context, id uuid.UUID) (*domain.User, err
 func (f *fakeUsers) FindByIDForShare(ctx context.Context, id uuid.UUID) (*domain.User, error) {
 	return f.FindByID(ctx, id)
 }
+func (f *fakeUsers) FindByIDForUpdate(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	return f.FindByID(ctx, id)
+}
 func (f *fakeUsers) UpdatePassword(_ context.Context, id uuid.UUID, hash string, must bool) error {
 	u, ok := f.byID[id]
 	if !ok {
@@ -117,6 +120,26 @@ func (f *fakeSessions) RevokeOthersForUser(_ context.Context, uid, keep uuid.UUI
 		}
 	}
 	return nil
+}
+
+func (f *fakeSessions) ListActiveByUser(_ context.Context, uid uuid.UUID, now time.Time) ([]domain.SessionInfo, error) {
+	out := []domain.SessionInfo{}
+	for _, s := range f.byID {
+		if s.UserID == uid && s.IsActive(now) {
+			out = append(out, domain.SessionInfo{ID: s.FamilyID, StartedAt: s.CreatedAt, LastActive: s.CreatedAt, ExpiresAt: s.AbsoluteExpiresAt, UserAgent: s.UserAgent, IPAddress: s.IPAddress})
+		}
+	}
+	return out, nil
+}
+func (f *fakeSessions) RevokeFamily(_ context.Context, uid, fam uuid.UUID, at time.Time, why domain.RevokeReason) (bool, error) {
+	any := false
+	for _, s := range f.byID {
+		if s.UserID == uid && s.FamilyID == fam && s.RevokedAt == nil {
+			s.RevokedAt, s.RevokedReason = &at, why
+			any = true
+		}
+	}
+	return any, nil
 }
 
 // activeSessions counts non-revoked sessions of a user.

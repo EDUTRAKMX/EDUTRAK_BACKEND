@@ -2,21 +2,26 @@
 
 API REST en Go (monolito modular, arquitectura hexagonal) para seguimiento académico y tutorial.
 
+> Parte del proyecto EDUTRAK ([organización](https://github.com/EDUTRAKMX) · [frontend Angular](https://github.com/EDUTRAKMX/EDUTRAK_FRONTEND)). Rama principal: `master`. Documentación académica, plan de pruebas, manual de usuario y matriz de cumplimiento en el repositorio [`.github`](https://github.com/EDUTRAKMX/.github) de la organización. Historial de cambios: [CHANGELOG.md](CHANGELOG.md).
+
 ## Estado real
 
 | Área | Estado |
 |---|---|
 | Bootstrap (config, logging, HTTP, graceful shutdown, pgx, migraciones) | Implementado |
-| Esquema PostgreSQL (23 tablas) | Implementado (`migrations/`) |
+| Esquema PostgreSQL (29 tablas: 23 del diccionario + 6 de seguridad de la migración 0014) | Implementado (`migrations/`, 14 migraciones) |
 | Identity (login, refresh, logout, me, cambio y reset de contraseña, alta de usuarios, RBAC) | Implementado |
+| MFA TOTP (alta con QR, desafío en el login, códigos de respaldo, política por rol, reinicio por ADMIN) | Implementado y verificado con pruebas automatizadas (unitarias + PostgreSQL real) |
+| Administración de sesiones (listar, cerrar una, cerrar las demás, identidad estable por dispositivo) | Implementado y verificado con pruebas automatizadas, incluida la carrera refresh/revocación |
+| Recuperación de contraseña: correo (SMTP), SMS y llamada (Twilio), con teléfono verificado y pregunta secreta como complemento | Implementado; probado con servidores falsos. **Entrega real no verificada** (sin credenciales de proveedor) |
 | Audit (escritura en `audit_logs`) | Solo registro; sin endpoints de consulta |
 | Academic (catálogos, periodos, grupos, inscripciones, asignaciones docentes, horarios, inscripciones a materia, consultas por rol) | Implementado (`/api/academic/*`) |
 | Grades (captura y corrección de calificaciones, consulta por alumno y por asignación docente) | Implementado (`/api/grades`, `/api/students/{id}/grades`, `/api/teaching-assignments/{id}/grades`) |
 | Attendance (sesiones, QR dinámico con red institucional, captura manual, retardos, cierre, consultas) | Implementado (`/api/attendance/*`); NFC solo previsto como método |
 | Justifications (solicitud con evidencias privadas, revisión Tutor → Profesor, JUSTIFIED atómico en Attendance, consultas) | Implementado (`/api/justifications/*`) |
 | Tutoring (alumnos del tutor, resumen académico, seguimientos append-only, historial) | Implementado (`/api/tutoring/*`); sin pendientes/estados (el esquema no los tiene) |
-| Plataforma (CORS por orígenes, cabeceras de seguridad, 404/405 en JSON, health/ready, Dockerfile, compose, CI) | Implementado; el CI **no** se ha ejecutado en GitHub |
-| OpenAPI (`api/openapi.yaml`, 76 operaciones) y guía de integración con el frontend | Implementado y validado por pruebas de contrato |
+| Plataforma (CORS por orígenes, cabeceras de seguridad, 404/405 en JSON, health/ready, Dockerfile, compose, CI) | Implementado. El estado de las ejecuciones previas del CI en GitHub no se pudo comprobar desde este entorno; los cambios de MFA/sesiones/recuperación **aún no** han pasado por CI en GitHub |
+| OpenAPI (`api/openapi.yaml`, 95 operaciones) y guía de integración con el frontend | Implementado y validado por pruebas de contrato |
 | Datos de demostración (`go run ./cmd/seed demo`) | Implementado (solo ficticios; se niega en producción) |
 | Analytics (indicadores por alumno/grupo, resumen del director, alertas explicables con recálculo idempotente) | Implementado (`/api/analytics/*`); sin predicción ni puntaje de riesgo |
 
@@ -52,6 +57,7 @@ Obligatorias: `DATABASE_URL`, `JWT_SECRET` (≥ 32 bytes). Todo lo demás tiene 
 | Justificantes | `STORAGE_DIR`, `MAX_EVIDENCE_MB` (≤ 10), `JUSTIFICATION_EVIDENCE_REQUIRED` |
 | Analytics | `ANALYTICS_ABSENCES_THRESHOLD` (3), `ANALYTICS_TREND_WINDOW` (5), `ANALYTICS_TREND_DROP_POINTS` (20): **propuestas técnicas del MVP**, no reglas institucionales |
 | Seeds | `SEED_ADMIN_NUMBER`, `SEED_ADMIN_PASSWORD`, `DEMO_PASSWORD` (opcional) |
+| MFA y recuperación | `DATA_ENCRYPTION_KEY` (Base64 de 32 bytes; **obligatoria en producción**; vacía en desarrollo = MFA y recuperación apagados), `MFA_REQUIRED_ROLES` (p. ej. `DIRECTOR,ADMIN`), `MFA_CHALLENGE_TTL` (5m, máx. 15m), `SMTP_HOST/PORT/USERNAME/PASSWORD/FROM/TLS`, `TWILIO_ACCOUNT_SID/AUTH_USER/AUTH_TOKEN/FROM/MESSAGING_SERVICE_SID`, `RECOVERY_MAX_REQUESTS_PER_ACCOUNT` (5), `RECOVERY_MAX_REQUESTS_PER_IP` (100), `RECOVERY_RATE_WINDOW` (1h), `RECOVERY_DEV_CONSOLE` (solo desarrollo: imprime los códigos en el log; se rechaza en producción) |
 | Pruebas | `TEST_DATABASE_URL` |
 
 **`ALLOWED_NETWORKS` (red institucional del QR).** Es una lista de CIDR/IP que *el backend ve* como origen de la petición. Cómo fijarla: (1) pide a Redes la(s) IP(s) **públicas de salida (NAT)** del campus si la API está en Internet, o el rango interno si la API está dentro de la red; (2) si hay un proxy inverso delante, ponlo en `TRUSTED_PROXIES` para que se lea `X-Forwarded-For` solo de él; (3) verifica con un celular en el Wi-Fi del campus y otro con datos móviles. Vacío = **nadie** puede hacer check-in (nunca "cualquier red"); `APP_ENV=production` no arranca sin rangos, con `/0` o con `ATTENDANCE_ALLOW_ANY_NETWORK`. `192.0.2.0/24` del ejemplo es un rango de documentación, no institucional.
@@ -70,7 +76,7 @@ Los puertos de las bases se publican solo en `127.0.0.1`. En producción: Postgr
 **Laboratorio en AWS (Práctica 3):** `infra/` crea con Terraform + Ansible, desde el workflow `infra-aws-practica3`, un bastión SSH, un balanceador NGINX, dos nodos con esta API y PostgreSQL, con hardening de SSH y PAM (llave RSA 4096 + contraseña + TOTP). Ver [infra/README.md](infra/README.md).
 
 ## Migraciones
-`migrations/0001…0012`, solo hacia adelante, aplicadas por `go run ./cmd/migrate` (o `docker compose --profile app up`, que lo ejecuta antes de la API). Cada archivo se aplica en una transacción y se registra; ejecutar el comando de nuevo no hace nada. **Nunca se editan migraciones ya aplicadas**: un cambio de esquema es una migración nueva. Las pruebas `internal/platform/database/schema_integration_test.go` cubren BD vacía y *upgrade* con datos previos (0007–0012).
+`migrations/0001…0014`, solo hacia adelante, aplicadas por `go run ./cmd/migrate` (o `docker compose --profile app up`, que lo ejecuta antes de la API). Cada archivo se aplica en una transacción y se registra; ejecutar el comando de nuevo no hace nada. **Nunca se editan migraciones ya aplicadas**: un cambio de esquema es una migración nueva. Las pruebas `internal/platform/database/schema_integration_test.go` cubren BD vacía y *upgrade* con datos previos (0007–0014). La `0014` añade `auth_sessions.family_id`, las tablas `user_mfa`, `mfa_backup_codes`, `mfa_challenges`, `user_phones`, `user_secret_questions`, `password_recovery_requests` y amplía los motivos de revocación; está probada en BD vacía y como *upgrade* con sesiones previas (`migration0014_integration_test.go`).
 
 ## Datos de demostración
 `go run ./cmd/seed demo` crea, **a través de la API real** (con todas sus reglas y auditoría) y solo con datos ficticios: 1 Director, 2 Tutores, 2 Profesores, 6 Alumnos, 2 materias con 4 unidades, un periodo activo con los grupos 2A (5 alumnos) y 2B (1), calificaciones (incluidas NA), 10 sesiones de asistencia cerradas con ausencias, retardos y una caída de asistencia, un justificante aprobado de punta a punta y otro pendiente, 2 seguimientos tutoriales y las alertas de Analytics ya recalculadas. Cuentas: `90000001` Director · `91000001`/`91000002` Tutores · `92000001`/`92000002` Profesores · `93000001`–`93000006` Alumnos; contraseña `demo-passphrase-2026` o la de `DEMO_PASSWORD` (ficticia; cámbiala si la demo es visible desde fuera). Es **idempotente y no destructiva**: si ya existe responde "nothing to do" y solo agrega, nunca borra. Para reiniciar la demo local el único camino es descartar la base de desarrollo **explícitamente** (`docker compose down -v` borra el volumen `edutrak_pg`; no lo ejecutes si ahí hay datos que quieras conservar) y repetir migrate + seed. El QR de asistencia no está en la demo porque exige la red institucional: con `ATTENDANCE_ALLOW_ANY_NETWORK=true` (solo dev) puede probarse a mano.
@@ -85,6 +91,37 @@ go test ./... -coverprofile=coverage.out && go tool cover -func=coverage.out | t
 ```
 Cada prueba de integración usa un esquema aislado. Recorridos entre módulos: `internal/app/e2e_journeys_integration_test.go` (Academic→Grades→Analytics, QR→cierre→Analytics, justificante→JUSTIFIED→alertas, cambio de tutor en todos los módulos). **Contrato:** `internal/app/openapi_contract_integration_test.go` valida `api/openapi.yaml` (documento válido, cada ruta del código documentada y viceversa, toda ruta no pública responde 401 sin token válido y respuestas reales de los siete módulos conformes a los esquemas).
 
+## Autenticación multifactor (MFA)
+TOTP (RFC 6238: HMAC-SHA1, 6 dígitos, paso de 30 s) compatible con Google/Microsoft Authenticator, implementado con la biblioteca estándar (sin dependencia nueva; verificado con los vectores del RFC).
+- **Alta:** sesión + contraseña (`POST /api/auth/mfa/enroll`) → secreto Base32 y URI `otpauth://` (el frontend dibuja el QR). El MFA **no** se activa hasta confirmar un código válido (`/mfa/confirm`), que entrega 10 **códigos de respaldo** (80 bits, un solo uso, solo su hash en BD) y **cierra las demás sesiones** (se abrieron sin segundo factor). Un autenticador activo no se reemplaza en silencio: hay que desactivarlo antes (contraseña + código).
+- **Login:** tras la contraseña, si hay MFA se devuelve `{mfa_required, challenge_token}` **sin token ni cookie**. El desafío vive 5 min, es de un solo uso, admite 5 códigos erróneos y los fallos cuentan también en un limitador por cuenta (429), de modo que repetir el paso de contraseña no da más intentos. Un código TOTP se acepta una sola vez (`user_mfa.last_used_step`, actualización atómica) y la tolerancia es el paso actual ±1 (±30 s).
+- **Almacenamiento:** el secreto TOTP se guarda cifrado con AES-256-GCM (clave `DATA_ENCRYPTION_KEY`, fuera del repositorio y de la base); no se puede *hashear* porque el servidor debe recalcular el código. Perder la clave inutiliza todos los autenticadores.
+- **Política:** `MFA_REQUIRED_ROLES` (vacía por defecto; recomendado en producción `DIRECTOR,ADMIN`). Un usuario de un rol obligado sin MFA recibe 403 `mfa_setup_required` en todo salvo `me`, `password`, `security` y el alta. Esos roles no pueden desactivar el MFA.
+- **Rutas alternativas:** `refresh` solo rota sesiones que ya pasaron el segundo factor; el cambio y la recuperación de contraseña **no** desactivan el MFA (el siguiente login lo vuelve a pedir); desactivar o reiniciar el MFA cierra sesiones.
+- **Autenticador perdido:** código de respaldo; si no hay, un ADMIN verifica a la persona **fuera de banda** y llama a `DELETE /api/admin/users/{id}/mfa`.
+- **Límite conocido:** quien robe la contraseña de una cuenta que **aún no** enroló MFA podría enrolar su propio autenticador. Mitigaciones: el alta exige contraseña y queda auditada, la política por rol fuerza el alta en la primera sesión de las cuentas sensibles, y las cuentas nuevas o reiniciadas por ADMIN entran con contraseña temporal y cambio obligatorio.
+
+## Administración de sesiones
+Cada rotación de refresh crea una fila nueva en `auth_sessions`; `family_id` (migración 0014) es el id de la primera fila de la cadena y se copia a cada sucesora: es la **identidad estable** de un dispositivo. `GET /api/auth/sessions` devuelve una entrada por dispositivo (id estable, `current`, inicio, última rotación, caducidad absoluta, navegador/SO/tipo tomados del `User-Agent` y la red `/24` o `/48` de la IP; nunca tokens, hashes, IP completa ni geolocalización). Cerrar un dispositivo (`DELETE /api/auth/sessions/{id}`) o todos los demás bloquea primero la fila del usuario (`FOR UPDATE`), el mismo orden que usa el refresh (`FOR SHARE`), así que un refresh concurrente o termina antes (y su sucesora también se revoca) o falla. Un id ajeno o inexistente da 404; la sesión actual da 422 (se usa logout). La prueba `TestSecurityRevokeRacingRefreshAlwaysCloses` repite 15 rondas de carrera contra PostgreSQL.
+
+## Recuperación de contraseña
+Puertos y adaptadores: `ports.CodeSender` con tres adaptadores en `internal/identity/adapters/delivery` (SMTP con TLS obligatorio, Twilio SMS, Twilio voz con TwiML en línea) más un adaptador de consola **solo para desarrollo**.
+
+| Método | Implementado | Verificado con pruebas automatizadas | Verificado con proveedor real |
+|---|---|---|---|
+| Correo institucional (SMTP) | Sí | Sí (servidor SMTP falso + flujo completo en PostgreSQL con adaptador de consola) | **No** (falta relay y credenciales) |
+| SMS (Twilio) | Sí | Sí (servidor Twilio falso: ruta, Basic auth, formulario) | **No** (falta cuenta de Twilio) |
+| Llamada (Twilio) | Sí | Sí (ídem; TwiML en línea) | **No** |
+| Pregunta secreta | Sí, **solo como complemento** | Sí | No aplica |
+
+Flujo: `request` (matrícula o correo institucional + método) → `verify` (código de 8 dígitos, 10 min, 5 intentos, un uso) → `reset` (token de un uso, 10 min; revoca **todas** las sesiones, consume las demás solicitudes y conserva el MFA). Las respuestas no dependen de que la cuenta exista (el envío ocurre en segundo plano), los límites por IP y por cuenta se aplican exista o no la cuenta, los códigos se guardan con HMAC con clave y una solicitud nueva invalida la anterior. SMS y llamada solo usan un teléfono **verificado antes** desde una sesión autenticada (`PUT /api/auth/phone` + código por SMS); nunca un número recibido en la petición anónima. Los métodos no configurados no se ofrecen (`GET /api/auth/recovery/methods`). **Decisión de seguridad:** la pregunta secreta nunca recupera una cuenta por sí sola; si la cuenta tiene una, su respuesta (hash Argon2id, catálogo fijo de preguntas no públicas) se exige *además* del código entregado. Si la evaluación académica exige cuatro métodos independientes, esa diferencia está documentada y pendiente de aceptación académica. Contrato de Twilio usado: `POST /2010-04-01/Accounts/{sid}/Messages.json` y `/Calls.json` (formulario, Basic auth); el código de éxito y el cuerpo de error no se confirmaron con la documentación oficial, por eso el adaptador acepta cualquier 2xx y solo reporta el código numérico del proveedor.
+
+## Requisitos de producción (resumen para despliegue)
+Con `APP_ENV=production` el arranque **falla** sin: `DATA_ENCRYPTION_KEY`, `AUTH_ALLOWED_ORIGINS` (https), `ALLOWED_NETWORKS`, `STORAGE_DIR` absoluto y secretos reales. Para activar los canales: `SMTP_*` y/o `TWILIO_*` (el canal sin credenciales simplemente no se ofrece). `RECOVERY_DEV_CONSOLE` y `SMTP_TLS=none` se rechazan. Detalle y lista de verificación en el repositorio de la organización (`docs/PRODUCTION_DEPLOYMENT_REQUIREMENTS.md`). Con más de una instancia, los limitadores en memoria no se comparten (limitación documentada).
+
+## Cobertura medida
+Medida en esta etapa con `go test ./... -coverprofile` contra PostgreSQL real (sin `-race`): **48.3 %** de sentencias en total (cobertura histórica anterior: 45.27 %). Por paquete de identity: aplicación 76.3 %, dominio 81.6 %, seguridad 88.2 %, entrega 82.2 %, HTTP 65.3 %. Las pruebas de integración viven en `internal/app` y no suman a la cobertura del adaptador PostgreSQL de identity (30.5 %). Cantidad de pruebas no equivale a cobertura; no hay un umbral oficial.
+
 ## Seguridad HTTP
 - Cabeceras en toda respuesta: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store` (las respuestas llevan tokens o datos académicos) y `X-Request-Id`. HSTS lo pone el proxy TLS.
 - CORS por orígenes exactos (`CORS_ALLOWED_ORIGINS`); las credenciales (cookies) solo se conceden a los orígenes de `AUTH_ALLOWED_ORIGINS`; preflight respondido por el middleware. La API se autoriza con `Authorization: Bearer`; la **única** cookie es el refresh token (`__Secure-edutrak_refresh`, `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`, sin `Domain`), que solo leen `refresh` y `logout`, protegidos contra CSRF (Origin exacto + cabecera `X-EduTrak-Client: web`). Detalle en [`docs/HTTP_AUTH_IMPLEMENTATION.md`](docs/HTTP_AUTH_IMPLEMENTATION.md).
@@ -94,7 +131,7 @@ Cada prueba de integración usa un esquema aislado. Recorridos entre módulos: `
 - JWT HS256 con algoritmo fijado y expiración obligatoria; el rol se lee de BD en cada petición; SQL siempre parametrizado; los ids de ruta no UUID dan 404; ADMIN no obtiene expedientes académicos.
 
 ## OpenAPI
-`api/openapi.yaml` (OpenAPI 3.0.3) documenta las 76 operaciones públicas (rutas, rol requerido, parámetros, cuerpos, `multipart/form-data` de evidencias, errores, ejemplos) y el esquema Bearer. Se valida sola en cada `go test` (ver Pruebas); para verlo en un visor: `npx @redocly/cli preview-docs api/openapi.yaml` (opcional, no es dependencia del proyecto). No hay endpoint que lo sirva. La guía de consumo desde el frontend está en [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md).
+`api/openapi.yaml` (OpenAPI 3.0.3) documenta las 95 operaciones públicas (rutas, rol requerido, parámetros, cuerpos, `multipart/form-data` de evidencias, errores, ejemplos) y el esquema Bearer. Se valida sola en cada `go test` (ver Pruebas); para verlo en un visor: `npx @redocly/cli preview-docs api/openapi.yaml` (opcional, no es dependencia del proyecto). No hay endpoint que lo sirva. La guía de consumo desde el frontend está en [`docs/FRONTEND_INTEGRATION.md`](docs/FRONTEND_INTEGRATION.md).
 
 ## Operación
 - **Iniciar:** `go run ./cmd/api` o `docker compose --profile app up -d`. **Detener:** `Ctrl+C`/SIGTERM (cierre ordenado) o `docker compose --profile app down` (sin `-v`, conserva datos).
@@ -118,6 +155,16 @@ Salud: `GET /healthz`, `GET /readyz`.
 | GET | `/api/users[?role=&status=&q=&limit=&offset=]` | DIRECTOR (directorio académico paginado: docentes, tutores y alumnos; sin correo ni datos de seguridad) |
 | POST | `/api/admin/users` | ADMIN |
 | PUT | `/api/admin/users/{id}/password` | ADMIN (contraseña temporal; revoca sesiones y fuerza cambio) |
+| DELETE | `/api/admin/users/{id}/mfa` | ADMIN (autenticador perdido sin códigos de respaldo: quita el MFA y revoca todas las sesiones) |
+| POST | `/api/auth/mfa/verify` | público + CSRF: segundo paso del login (desafío + código) |
+| GET | `/api/auth/security` | autenticado (resumen de MFA, teléfono, pregunta y métodos; sin secretos) |
+| POST | `/api/auth/mfa/enroll` · `/confirm` · `/disable` · `/backup-codes` | autenticado; requieren contraseña (y código para desactivar/regenerar) |
+| GET · DELETE | `/api/auth/sessions` | autenticado (listar sesiones activas · cerrar todas las demás) |
+| DELETE | `/api/auth/sessions/{id}` | autenticado (cierra un dispositivo; un id ajeno da 404) |
+| PUT · POST | `/api/auth/phone` · `/phone/verify` · `/phone/remove` | autenticado (teléfono de recuperación verificado por SMS) |
+| PUT · POST | `/api/auth/secret-question` · `/secret-question/remove` | autenticado (complemento de la recuperación) |
+| GET | `/api/auth/recovery/methods` | público (solo configuración del despliegue) |
+| POST | `/api/auth/recovery/request` · `/verify` · `/reset` | públicos + CSRF; respuestas genéricas, con límite de intentos |
 
 ### Academic (`/api/academic`)
 Todas las rutas exigen `Authorization: Bearer <access_token>` (401 si falta o es inválido). La **autorización real** (rol + relación con el recurso) la deciden los casos de uso a partir de la identidad autenticada; ningún id de profesor, tutor o alumno enviado por el cliente sustituye al del token. Un `ADMIN` administra cuentas pero **no** accede a grupos, horarios ni inscripciones (403). Un recurso inexistente (o un id que no es UUID) responde 404; uno existente pero ajeno, 403. Las listas responden `{"data":[...]}`. Las rutas de abajo son relativas a `/api/academic`.
@@ -540,18 +587,19 @@ Cada módulo: `domain / application / ports / adapters`.
 
 **Sesiones**
 - Cambiar contraseña exige la contraseña actual, conserva la sesión desde la que se hizo y revoca todas las demás. El reset de ADMIN revoca todas.
-- Cada sesión revocada guarda su motivo: `ROTATED`, `LOGOUT`, `PASSWORD_CHANGED`, `PASSWORD_RESET`, `REUSE_DETECTED`.
+- Cada sesión revocada guarda su motivo: `ROTATED`, `LOGOUT`, `PASSWORD_CHANGED`, `PASSWORD_RESET`, `REUSE_DETECTED`, `REMOTE_LOGOUT`, `MFA_CHANGED`, `MFA_RESET`, `PASSWORD_RECOVERED`.
 - **Vigencia**: el access token dura 15 min; la ventana de inactividad del refresh token es `REFRESH_TOKEN_TTL` (7 días, se renueva en cada refresh) y el inicio de sesión tiene un **tope absoluto** `SESSION_ABSOLUTE_TTL` (30 días) que ningún refresh mueve (`auth_sessions.absolute_expires_at`, migración 0013). La sesión termina en lo primero que ocurra.
 - Un refresh token revocado siempre da 401. **Solo** un token `ROTATED` presentado después de 10 s (periodo de gracia para reintentos/doble pestaña) se considera reutilización: se revocan las sesiones activas del usuario y se audita `identity.refresh_reuse_detected`. Un token cerrado por logout o cambio de contraseña nunca afecta a otras sesiones.
 
 **Rate limiting de login** (en memoria, por proceso): se limitan los fallos por cuenta+IP (5) y por IP (150, holgado a propósito porque toda la red universitaria puede salir por una misma IP pública/NAT) en 15 min (`LOGIN_*` en `.env.example`), siempre *antes* de consultar al usuario, así que cuentas existentes e inexistentes se comportan igual (429 + `Retry-After`). La cuenta se combina con la IP para que un tercero no pueda bloquear a la víctima. No almacena contraseñas. Con más de una instancia habría que sustituirlo (puerto `ports.LoginLimiter`).
 
-**Auditoría actual** (`audit_logs`, sin secretos): `identity.user_created`, `identity.password_changed`, `identity.password_reset`, `identity.logout`, `identity.refresh_reuse_detected`. No se audita el login exitoso (cada sesión ya queda en `auth_sessions` con IP y user-agent, y sería mucho volumen) ni el login fallido (lo cubren el rate limit y el log de acceso).
+**Auditoría actual** (`audit_logs`, sin secretos): `identity.user_created`, `identity.password_changed`, `identity.password_reset`, `identity.logout`, `identity.refresh_reuse_detected`, `identity.mfa_enrollment_started|enabled|disabled|reset|backup_code_used|backup_codes_regenerated`, `identity.session_revoked`, `identity.other_sessions_revoked`, `identity.recovery_requested`, `identity.password_recovered`, `identity.phone_verification_sent|verified|removed`, `identity.secret_question_set|removed` (ninguno lleva códigos, secretos, tokens ni números telefónicos). No se audita el login exitoso (cada sesión ya queda en `auth_sessions` con IP y user-agent, y sería mucho volumen) ni el login fallido (lo cubren el rate limit y el log de acceso).
 
 ## Limitaciones conocidas
 - El rate limiting es por proceso; no protege contra un ataque distribuido sobre una cuenta desde muchas IPs.
 - Migraciones solo hacia adelante.
-- El workflow de CI está escrito pero **no se ha ejecutado en GitHub**.
+- Las nuevas pruebas de MFA/sesiones/recuperación aún no han corrido en GitHub Actions (se ejecutarán en el Pull Request); el historial previo del CI no se verificó desde este entorno.
+- La entrega real por SMTP y Twilio **no** se ha verificado (ver *Recuperación de contraseña*).
 - No hay endpoint de consulta de auditoría.
 - Datos de prueba: solo ficticios (matrículas tipo `10000001`).
 - No se ha validado un despliegue real: TLS, proxy, rangos de red, respaldos y monitoreo dependen de la infraestructura de la institución. Este repositorio **no** afirma estar "listo para producción".

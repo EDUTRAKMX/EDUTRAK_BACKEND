@@ -47,7 +47,7 @@ func normalize(path string) string { return paramRe.ReplaceAllString(path, "{}")
 // routesInSource extracts "METHOD /path" from the handlers that register routes.
 func routesInSource(t *testing.T) map[string]bool {
 	t.Helper()
-	files, _ := filepath.Glob("../*/adapters/http/handler.go")
+	files, _ := filepath.Glob("../*/adapters/http/*handler.go")
 	files = append(files, "app.go")
 	baseRe := regexp.MustCompile(`const base = "([^"]*)"`)
 	routeRe := regexp.MustCompile(`(?:route|mux\.Handle(?:Func)?)\("([A-Z]+) ([^"]*)"(\s*\+\s*base)?(?:\s*\+\s*"([^"]*)")?`)
@@ -122,6 +122,10 @@ func TestEveryDocumentedOperationRequiresAuthentication(t *testing.T) {
 	public := map[string]bool{
 		"GET /healthz": true, "GET /readyz": true, "POST /api/auth/login": true, "POST /api/auth/refresh": true,
 		"POST /api/auth/logout": true,
+		// The anonymous steps of MFA login and password recovery (their protection is the challenge/ticket and
+		// the CSRF check; TestSecurity* covers them).
+		"POST /api/auth/mfa/verify": true, "GET /api/auth/recovery/methods": true, "POST /api/auth/recovery/request": true,
+		"POST /api/auth/recovery/verify": true, "POST /api/auth/recovery/reset": true,
 	}
 	id := uuid.NewString()
 	n := 0
