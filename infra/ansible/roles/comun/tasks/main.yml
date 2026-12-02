@@ -251,8 +251,5 @@
     state: stopped
     masked: true
   loop: "{{ p3_unidades_innecesarias }}"
-<<<<<<< HEAD
   when: p3_unidades.stdout is search('(?m)^' ~ (item | regex_escape) ~ '\s')
-=======
-  when: p3_unidades.stdout is search('(?m)^' ~ (item | regex_escape) ~ '\s')
->>>>>>> 25b49b687561622a3f919ae87c5d087435e73d76
+  
