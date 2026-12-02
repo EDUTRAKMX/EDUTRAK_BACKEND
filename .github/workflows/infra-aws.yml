@@ -35,6 +35,10 @@ on:
         description: "Al terminar, bloquear la cuenta temporal de Ansible (solo quedan llave + contraseña + TOTP)"
         type: boolean
         default: true
+      dominio:
+        description: "Dominio público de EDUTRAK sin https:// (ej. edutrak.midominio.com). Obligatorio para aplicar/recrear"
+        type: string
+        default: ""
       redes_asistencia:
         description: "ALLOWED_NETWORKS de la API (CIDR de la red institucional). Vacío = ADMIN_CIDRS"
         type: string
@@ -132,8 +136,13 @@ jobs:
           REGION: ${{ inputs.region }}
           TIPO: ${{ inputs.tipo_instancia }}
           REDES: ${{ inputs.redes_asistencia }}
+          DOMINIO: ${{ inputs.dominio }}
+          ACCION_IN: ${{ inputs.accion }}
         run: |
           set -euo pipefail
+          if [[ $ACCION_IN == aplicar || $ACCION_IN == recrear ]]; then
+            [[ $DOMINIO =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { echo "::error::dominio es obligatorio para aplicar/recrear (minúsculas, sin https:// ni barra final)"; exit 1; }
+          fi
           [[ $NOMBRE =~ ^[A-Za-z][A-Za-z0-9_.-]{0,62}$ ]] || { echo "::error::nombre_bastion inválido"; exit 1; }
           [[ $REGION =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || { echo "::error::región inválida"; exit 1; }
           [[ $TIPO =~ ^[a-z][a-z0-9]*\.[a-z0-9]+$ ]] || { echo "::error::tipo de instancia inválido"; exit 1; }
@@ -362,6 +371,7 @@ jobs:
           BLOQUEAR: ${{ inputs.bloquear_aprovisionamiento }}
           CREAR_ADMIN: ${{ inputs.crear_admin_app }}
           REDES: ${{ inputs.redes_asistencia }}
+          DOMINIO: ${{ inputs.dominio }}
           ADMIN_CIDRS: ${{ secrets.ADMIN_CIDRS }}
           ADMIN_NUMERO: ${{ vars.APP_ADMIN_NUMERO || '10000001' }}
         run: |
@@ -379,6 +389,7 @@ jobs:
               "p3_app_redes_asistencia": ",".join(c.strip() for c in redes.split(",") if c.strip()),
               "p3_app_crear_admin": os.environ["CREAR_ADMIN"] == "true",
               "p3_app_admin_numero": os.environ["ADMIN_NUMERO"],
+              "p3_dominio": os.environ["DOMINIO"],
           }
           fd = os.open(f"{t}/despliegue.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
           with os.fdopen(fd, "w") as f:

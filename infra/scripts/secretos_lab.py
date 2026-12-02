@@ -68,6 +68,11 @@ def codigos_emergencia() -> str:
     return " ".join(str(secrets.randbelow(90_000_000) + 10_000_000) for _ in range(5))
 
 
+def clave_cifrado() -> str:
+    """DATA_ENCRYPTION_KEY: 32 bytes aleatorios en Base64 (equivale a openssl rand -base64 32)."""
+    return base64.b64encode(secrets.token_bytes(32)).decode()
+
+
 def jwt() -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(48)).decode().rstrip("=")
 
@@ -143,6 +148,10 @@ def cmd_asegurar(a: argparse.Namespace) -> int:
     datos["bd_app_password"] = alm.asegurar("bd/app_password", alfanumerica, "PostgreSQL edutrak_app")
     datos["app_jwt_secret"] = alm.asegurar("app/jwt_secret", jwt, "JWT_SECRET de la API (igual en ambos Pages)")
     datos["app_admin_password"] = alm.asegurar("app/admin_password", contrasena, "Contrasena del primer ADMIN")
+    # Se crea UNA vez y nunca se regenera: cifra secretos TOTP y telefonos guardados en la BD.
+    datos["app_data_encryption_key"] = alm.asegurar(
+        "app/data_encryption_key", clave_cifrado, "DATA_ENCRYPTION_KEY de la API (no regenerar: cifra datos de la BD)"
+    )
 
     if a.mascara_gha:
         # GitHub Actions oculta estos valores en cualquier log posterior.

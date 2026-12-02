@@ -101,7 +101,7 @@
   ansible.builtin.copy:
     dest: /etc/sudoers.d/00-p3-politica
     content: |
-      # {{ ansible_managed }}
+      # Gestionado por Ansible (Practica 3); los cambios manuales se pierden
       Defaults    use_pty
       Defaults    logfile="/var/log/sudo.log"
       Defaults    timestamp_timeout=5
@@ -116,7 +116,7 @@
   ansible.builtin.copy:
     dest: "/etc/sudoers.d/{{ item.nombre }}"
     content: |
-      # {{ ansible_managed }}
+      # Gestionado por Ansible (Practica 3); los cambios manuales se pierden
       {{ item.nombre }} ALL=(ALL:ALL) PASSWD: ALL
     owner: root
     group: root
