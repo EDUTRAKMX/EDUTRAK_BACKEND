@@ -39,6 +39,12 @@ func newWorld(t *testing.T) *world { return newWorldWith(t, nil) }
 
 // newWorldWith lets a test adjust the configuration (networks, proxies...) before the handler is built.
 func newWorldWith(t *testing.T, mutate func(*config.Config)) *world {
+	return newWorldLogged(t, mutate, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// newWorldLogged is newWorldWith with an explicit logger (the recovery tests read the development-console
+// sender's output from it).
+func newWorldLogged(t *testing.T, mutate func(*config.Config), log *slog.Logger) *world {
 	t.Helper()
 	db := dbtest.New(t)
 	cfg := config.Config{
@@ -48,7 +54,7 @@ func newWorldWith(t *testing.T, mutate func(*config.Config)) *world {
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	idsvc, err := app.NewIdentityService(db, cfg)
+	idsvc, err := app.NewIdentityService(db, cfg, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +78,7 @@ func newWorldWith(t *testing.T, mutate func(*config.Config)) *world {
 		}
 		w.ids[a.key] = u.ID.String()
 	}
-	h, err := app.NewHTTPHandler(db, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := app.NewHTTPHandler(db, cfg, log)
 	if err != nil {
 		t.Fatal(err)
 	}

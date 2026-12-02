@@ -24,11 +24,14 @@ import (
 	gradeshttp "github.com/edutrak/backend/internal/grades/adapters/http"
 	gradespg "github.com/edutrak/backend/internal/grades/adapters/postgres"
 	gradesapp "github.com/edutrak/backend/internal/grades/application"
+	iddelivery "github.com/edutrak/backend/internal/identity/adapters/delivery"
 	idhttp "github.com/edutrak/backend/internal/identity/adapters/http"
 	idpg "github.com/edutrak/backend/internal/identity/adapters/postgres"
 	idratelimit "github.com/edutrak/backend/internal/identity/adapters/ratelimit"
 	idsecurity "github.com/edutrak/backend/internal/identity/adapters/security"
 	idapp "github.com/edutrak/backend/internal/identity/application"
+	iddomain "github.com/edutrak/backend/internal/identity/domain"
+	idports "github.com/edutrak/backend/internal/identity/ports"
 	justattendance "github.com/edutrak/backend/internal/justifications/adapters/attendance"
 	justhttp "github.com/edutrak/backend/internal/justifications/adapters/http"
 	justpg "github.com/edutrak/backend/internal/justifications/adapters/postgres"
@@ -47,8 +50,9 @@ type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now().UTC() }
 
-// NewIdentityService builds the identity use cases on top of PostgreSQL.
-func NewIdentityService(db *database.DB, cfg config.Config) (*idapp.Service, error) {
+// NewIdentityService builds the identity use cases on top of PostgreSQL. MFA and password recovery are
+// wired only when DATA_ENCRYPTION_KEY is configured (always, in production).
+func NewIdentityService(db *database.DB, cfg config.Config, log ...*slog.Logger) (*idapp.Service, error) {
 	tokens, err := idsecurity.NewJWTTokenService(cfg.JWTSecret, cfg.AccessTokenTTL)
 	if err != nil {
 		return nil, err
@@ -58,7 +62,7 @@ func NewIdentityService(db *database.DB, cfg config.Config) (*idapp.Service, err
 		idratelimit.Rule{MaxFailures: cfg.LoginMaxFailuresPerAccount, Window: cfg.LoginRateWindow},
 		idratelimit.Rule{MaxFailures: cfg.LoginMaxFailuresPerIP, Window: cfg.LoginRateWindow})
 	users := idpg.NewUserRepository(db)
-	return idapp.NewService(idapp.Deps{
+	deps := idapp.Deps{
 		Limiter:            limiter,
 		Users:              users,
 		Directory:          users,
@@ -71,7 +75,72 @@ func NewIdentityService(db *database.DB, cfg config.Config) (*idapp.Service, err
 		NewID:              uuid.New,
 		RefreshTTL:         cfg.RefreshTokenTTL,
 		SessionAbsoluteTTL: cfg.SessionAbsoluteTTL,
-	})
+	}
+	if len(log) > 0 {
+		deps.Logger = log[0]
+	}
+	if len(cfg.DataEncryptionKey) > 0 {
+		box, err := idsecurity.NewSecretBox(cfg.DataEncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		deps.Box = box
+		deps.MFA = idpg.NewMFARepository(db)
+		deps.Phones = idpg.NewPhoneRepository(db)
+		deps.Questions = idpg.NewSecretQuestionRepository(db)
+		deps.Recovery = idpg.NewRecoveryRepository(db)
+		deps.MFAChallengeTTL = cfg.MFAChallengeTTL
+		for _, r := range cfg.MFARequiredRoles {
+			deps.MFARequiredRoles = append(deps.MFARequiredRoles, iddomain.Role(r))
+		}
+		deps.RecoveryLimiter = idratelimit.New(clock,
+			idratelimit.Rule{MaxFailures: cfg.RecoveryMaxPerAccount, Window: cfg.RecoveryRateWindow},
+			idratelimit.Rule{MaxFailures: cfg.RecoveryMaxPerIP, Window: cfg.RecoveryRateWindow})
+		deps.Senders, err = recoverySenders(cfg, deps.Logger)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return idapp.NewService(deps)
+}
+
+// recoverySenders builds the delivery adapter of every configured channel.
+func recoverySenders(cfg config.Config, log *slog.Logger) (map[iddomain.RecoveryMethod]idports.CodeSender, error) {
+	out := map[iddomain.RecoveryMethod]idports.CodeSender{}
+	if cfg.SMTP.Enabled() {
+		s, err := iddelivery.NewSMTPSender(iddelivery.SMTPConfig{
+			Host: cfg.SMTP.Host, Port: cfg.SMTP.Port, Username: cfg.SMTP.Username, Password: cfg.SMTP.Password,
+			From: cfg.SMTP.From, ImplicitTLS: cfg.SMTP.TLS == "implicit", InsecureNoTLS: cfg.SMTP.TLS == "none",
+		})
+		if err != nil {
+			return nil, err
+		}
+		out[iddomain.RecoveryEmail] = s
+	}
+	if cfg.Twilio.Enabled() {
+		tc := iddelivery.TwilioConfig{AccountSID: cfg.Twilio.AccountSID, AuthUser: cfg.Twilio.AuthUser, AuthSecret: cfg.Twilio.AuthToken,
+			From: cfg.Twilio.From, MessagingServiceSID: cfg.Twilio.MessagingServiceSID}
+		sms, err := iddelivery.NewTwilioSMS(tc)
+		if err != nil {
+			return nil, err
+		}
+		out[iddomain.RecoverySMS] = sms
+		if cfg.Twilio.From != "" { // voice calls need a number, a messaging service is not enough
+			voice, err := iddelivery.NewTwilioVoice(tc)
+			if err != nil {
+				return nil, err
+			}
+			out[iddomain.RecoveryCall] = voice
+		}
+	}
+	if cfg.RecoveryDevConsole && log != nil {
+		for _, m := range []iddomain.RecoveryMethod{iddomain.RecoveryEmail, iddomain.RecoverySMS, iddomain.RecoveryCall} {
+			if out[m] == nil {
+				out[m] = iddelivery.ConsoleSender{Log: log, Method: string(m)}
+			}
+		}
+	}
+	return out, nil
 }
 
 // NewAcademicService builds the academic use cases on top of PostgreSQL.
@@ -182,7 +251,7 @@ func NewAnalyticsService(db *database.DB, cfg config.Config) *analyticsapp.Servi
 
 // NewHTTPHandler returns the full API handler.
 func NewHTTPHandler(db *database.DB, cfg config.Config, log *slog.Logger) (http.Handler, error) {
-	identity, err := NewIdentityService(db, cfg)
+	identity, err := NewIdentityService(db, cfg, log)
 	if err != nil {
 		return nil, err
 	}

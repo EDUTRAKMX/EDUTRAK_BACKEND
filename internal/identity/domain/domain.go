@@ -124,16 +124,23 @@ func ValidateNewUser(number, firstName, lastName string, roles []Role) error {
 type RevokeReason string
 
 const (
-	RevokeRotated         RevokeReason = "ROTATED"          // normal refresh rotation
-	RevokeLogout          RevokeReason = "LOGOUT"           // explicit logout
-	RevokePasswordChanged RevokeReason = "PASSWORD_CHANGED" // user changed their password
-	RevokePasswordReset   RevokeReason = "PASSWORD_RESET"   // an ADMIN reset the password
-	RevokeReuseDetected   RevokeReason = "REUSE_DETECTED"   // revoked because a rotated token was replayed
+	RevokeRotated         RevokeReason = "ROTATED"            // normal refresh rotation
+	RevokeLogout          RevokeReason = "LOGOUT"             // explicit logout
+	RevokePasswordChanged RevokeReason = "PASSWORD_CHANGED"   // user changed their password
+	RevokePasswordReset   RevokeReason = "PASSWORD_RESET"     // an ADMIN reset the password
+	RevokeReuseDetected   RevokeReason = "REUSE_DETECTED"     // revoked because a rotated token was replayed
+	RevokeRemote          RevokeReason = "REMOTE_LOGOUT"      // the owner closed this device from another session
+	RevokeMFAChanged      RevokeReason = "MFA_CHANGED"        // MFA was enabled, disabled or its codes regenerated
+	RevokeMFAReset        RevokeReason = "MFA_RESET"          // an ADMIN reset the user's MFA
+	RevokePasswordRecover RevokeReason = "PASSWORD_RECOVERED" // the password was reset through self-service recovery
 )
 
 // Session is a revocable login. Only the hash of the refresh token is kept.
 type Session struct {
-	ID               uuid.UUID
+	ID uuid.UUID
+	// FamilyID identifies the login across refresh rotations: it is the ID of the first session of the
+	// chain and is copied to every successor. It is what the owner sees and revokes as "a device".
+	FamilyID         uuid.UUID
 	UserID           uuid.UUID
 	RefreshTokenHash string
 	UserAgent        string
@@ -159,6 +166,8 @@ type Principal struct {
 	SessionID          uuid.UUID
 	Roles              []Role
 	MustChangePassword bool
+	// MFASetupRequired is set when policy demands MFA for the caller's roles and none is enrolled yet.
+	MFASetupRequired bool
 }
 
 func (p Principal) HasRole(r Role) bool {

@@ -52,6 +52,11 @@ func (r *UserRepository) FindByIDForShare(ctx context.Context, id uuid.UUID) (*d
 	return scanUser(r.db.Q(ctx).QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id = $1 FOR SHARE OF u`, id))
 }
 
+// FindByIDForUpdate locks the user row exclusively until the transaction ends (see ports.UserRepository).
+func (r *UserRepository) FindByIDForUpdate(ctx context.Context, id uuid.UUID) (*domain.User, error) {
+	return scanUser(r.db.Q(ctx).QueryRow(ctx, `SELECT `+userColumns+` FROM users u WHERE u.id = $1 FOR UPDATE OF u`, id))
+}
+
 // Create inserts the user and its roles. Call it inside a transaction (the
 // application layer does) so a failure cannot leave a user without roles.
 func (r *UserRepository) Create(ctx context.Context, u *domain.User) error {
@@ -162,12 +167,12 @@ type SessionRepository struct{ db *database.DB }
 
 func NewSessionRepository(db *database.DB) *SessionRepository { return &SessionRepository{db: db} }
 
-const sessionColumns = `id, user_id, refresh_token_hash, COALESCE(user_agent, ''), COALESCE(host(ip_address), ''), created_at, expires_at, absolute_expires_at, revoked_at, COALESCE(revoked_reason, '')`
+const sessionColumns = `id, family_id, user_id, refresh_token_hash, COALESCE(user_agent, ''), COALESCE(host(ip_address), ''), created_at, expires_at, absolute_expires_at, revoked_at, COALESCE(revoked_reason, '')`
 
 func scanSession(row pgx.Row) (*domain.Session, error) {
 	var s domain.Session
 	var reason string
-	err := row.Scan(&s.ID, &s.UserID, &s.RefreshTokenHash, &s.UserAgent, &s.IPAddress, &s.CreatedAt, &s.ExpiresAt, &s.AbsoluteExpiresAt, &s.RevokedAt, &reason)
+	err := row.Scan(&s.ID, &s.FamilyID, &s.UserID, &s.RefreshTokenHash, &s.UserAgent, &s.IPAddress, &s.CreatedAt, &s.ExpiresAt, &s.AbsoluteExpiresAt, &s.RevokedAt, &reason)
 	s.RevokedReason = domain.RevokeReason(reason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrUnauthenticated
@@ -180,9 +185,9 @@ func scanSession(row pgx.Row) (*domain.Session, error) {
 
 func (r *SessionRepository) Create(ctx context.Context, s *domain.Session) error {
 	_, err := r.db.Q(ctx).Exec(ctx,
-		`INSERT INTO auth_sessions (id, user_id, refresh_token_hash, user_agent, ip_address, created_at, expires_at, absolute_expires_at)
-		 VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, '')::inet, $6, $7, $8)`,
-		s.ID, s.UserID, s.RefreshTokenHash, truncate(s.UserAgent, 255), s.IPAddress, s.CreatedAt, s.ExpiresAt, s.AbsoluteExpiresAt)
+		`INSERT INTO auth_sessions (id, family_id, user_id, refresh_token_hash, user_agent, ip_address, created_at, expires_at, absolute_expires_at)
+		 VALUES ($1, $9, $2, $3, NULLIF($4, ''), NULLIF($5, '')::inet, $6, $7, $8)`,
+		s.ID, s.UserID, s.RefreshTokenHash, truncate(s.UserAgent, 255), s.IPAddress, s.CreatedAt, s.ExpiresAt, s.AbsoluteExpiresAt, s.FamilyID)
 	return err
 }
 
@@ -221,6 +226,38 @@ func (r *SessionRepository) RevokeOthersForUser(ctx context.Context, userID, kee
 		`UPDATE auth_sessions SET revoked_at = $3, revoked_reason = $4 WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`,
 		userID, keepID, at, string(reason))
 	return err
+}
+
+func (r *SessionRepository) ListActiveByUser(ctx context.Context, userID uuid.UUID, now time.Time) ([]domain.SessionInfo, error) {
+	rows, err := r.db.Q(ctx).Query(ctx,
+		`SELECT s.family_id, (SELECT min(f.created_at) FROM auth_sessions f WHERE f.user_id = s.user_id AND f.family_id = s.family_id),
+		        s.created_at, s.absolute_expires_at, COALESCE(s.user_agent, ''), COALESCE(host(s.ip_address), '')
+		   FROM auth_sessions s
+		  WHERE s.user_id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 AND s.absolute_expires_at > $2
+		  ORDER BY s.created_at DESC`, userID, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.SessionInfo{}
+	for rows.Next() {
+		var i domain.SessionInfo
+		if err := rows.Scan(&i.ID, &i.StartedAt, &i.LastActive, &i.ExpiresAt, &i.UserAgent, &i.IPAddress); err != nil {
+			return nil, err
+		}
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+func (r *SessionRepository) RevokeFamily(ctx context.Context, userID, familyID uuid.UUID, at time.Time, reason domain.RevokeReason) (bool, error) {
+	tag, err := r.db.Q(ctx).Exec(ctx,
+		`UPDATE auth_sessions SET revoked_at = $3, revoked_reason = $4 WHERE user_id = $1 AND family_id = $2 AND revoked_at IS NULL`,
+		userID, familyID, at, string(reason))
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func truncate(s string, n int) string {

@@ -87,6 +87,14 @@ Profesor: tabla `GET /api/teaching-assignments/{id}/grades` (celda por unidad, `
 ## 6. Cambios de relación mientras la app está abierta
 Si el Director cambia el tutor de un grupo o el profesor de una asignación, el acceso cambia **al instante** en todos los módulos. La UI debe tolerar 403/404 en pantallas que antes funcionaban y refrescar sus listas.
 
+## 6.1 MFA, sesiones y recuperación (Unidad 3)
+- `POST /api/auth/login` puede responder **`mfa_required: true` + `challenge_token`** en lugar de una sesión; se canjea en `POST /api/auth/mfa/verify` con un código TOTP de 6 dígitos o un código de respaldo (un solo uso). El desafío dura 5 min y admite 5 intentos.
+- Gestión (con access token): `GET /api/auth/security`, `POST /api/auth/mfa/{enroll,confirm,disable}`, `POST /api/auth/mfa/backup-codes`, `GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`, `PUT /api/auth/phone`, `POST /api/auth/phone/{verify,remove}`, `PUT /api/auth/secret-question`, `POST /api/auth/secret-question/remove`. Las acciones sensibles exigen la contraseña actual (y el código en `disable`, que responde 403 `mfa_required_by_policy` para los roles de `MFA_REQUIRED_ROLES`).
+- Si `MFA_REQUIRED_ROLES` incluye el rol del usuario y aún no tiene MFA, las rutas protegidas responden **403 `mfa_setup_required`**: la UI debe llevar a la pantalla de seguridad.
+- Recuperación (anónima, protegida contra CSRF como el login): `GET /api/auth/recovery/methods`, `POST /api/auth/recovery/request` (respuesta genérica 202 con `recovery_id`), `POST /api/auth/recovery/verify`, `POST /api/auth/recovery/reset`. Un canal sin proveedor responde 503 `channel_unavailable`; 429 con `Retry-After` al exceder el límite.
+- Revocar la propia sesión actual desde la lista no está permitido como «otra sesión»; usa logout. Tras restablecer la contraseña todas las sesiones quedan cerradas y la MFA se conserva.
+- Contrato completo: `api/openapi.yaml` (95 operaciones).
+
 ## 7. Incompatibilidades y límites conocidos
 - El token de evidencia/QR no puede ir en la URL (por diseño); ver descarga con `fetch`.
 - No hay endpoint de listado de sesiones de asistencia por fecha. Para los selectores del DIRECTOR (tutor, profesor, alumno) usa `GET /api/users`; para el profesor, los alumnos de una asignación salen de `GET /api/academic/teaching-assignments/{id}/students` (cada fila trae el `subject_enrollment_id` que piden asistencia manual y calificaciones).

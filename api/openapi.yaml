@@ -108,12 +108,18 @@ paths:
             example: {institutional_number: '40000001', password: 'student-passphrase-123'}
       responses:
         '200':
-          description: Session created; the refresh cookie is set
+          description: |
+            Either the session (`AuthResult`; the refresh cookie is set) or, when the account has MFA enabled,
+            `MfaRequired`: the password was right but **no token and no cookie** are issued until
+            `POST /api/auth/mfa/verify` succeeds.
           headers:
             Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/AuthResult'}
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/AuthResult'}
+                  - {$ref: '#/components/schemas/MfaRequired'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403':
@@ -262,6 +268,416 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '422': {$ref: '#/components/responses/Unprocessable'}
+  /api/auth/mfa/verify:
+    post:
+      tags: [Identity]
+      summary: Second step of a login with MFA
+      description: |
+        Public, **CSRF protected** like login. Redeems the single-use `challenge_token` of `POST /api/auth/login` with a 6-digit
+        TOTP code or a backup code. The challenge lives `MFA_CHALLENGE_TTL` (5 min), tolerates 5 wrong codes and is consumed
+        on success; failures also count against a per-account limiter (429), so repeating the password step does not buy
+        more guesses. A TOTP code is accepted once (replay-protected); the acceptance window is the current 30 s step ±1.
+        On success the session is created exactly as in login (cookie + access token).
+      security: []
+      parameters:
+        - {$ref: '#/components/parameters/OriginHeader'}
+        - {$ref: '#/components/parameters/WebClientHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MfaVerifyRequest'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuthResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/security:
+    get:
+      tags: [Identity]
+      summary: Own security settings
+      description: |
+        MFA state, verified phone hint (never the number), secret-question code (never the answer), configured recovery methods and the catalogue of questions. Also reachable while MFA enrolment or a password change is still pending.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SecuritySummary'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/mfa/enroll:
+    post:
+      tags: [Identity]
+      summary: Start authenticator setup
+      description: |
+        Needs the password (re-authentication). Generates a new TOTP secret, stores it encrypted and returns it once, with the
+        `otpauth://` URI to render as a QR code. Refused with 409 `mfa_already_enabled` when an authenticator is active.
+        MFA stays inactive until `POST /api/auth/mfa/confirm`. 503 `channel_unavailable` when the deployment has no
+        `DATA_ENCRYPTION_KEY`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordRequest'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MfaEnrollment'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/mfa/confirm:
+    post:
+      tags: [Identity]
+      summary: Activate the authenticator
+      description: |
+        Verifies a code from the authenticator. Activates MFA, returns the 10 single-use backup codes (the only time they exist
+        in clear) and **revokes the user's other sessions**, which were opened without the second factor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CodeRequest'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BackupCodes'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/mfa/disable:
+    post:
+      tags: [Identity]
+      summary: Disable MFA
+      description: |
+        Needs the password and a valid TOTP or backup code. Refused (403 `mfa_required_by_policy`) for roles listed in `MFA_REQUIRED_ROLES`. Revokes the other sessions.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordCodeRequest'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/mfa/backup-codes:
+    post:
+      tags: [Identity]
+      summary: Regenerate backup codes
+      description: |
+        Needs the password and a valid code. Replaces all backup codes; the old ones stop working.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordCodeRequest'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BackupCodes'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/sessions:
+    get:
+      tags: [Identity]
+      summary: List own active sessions
+      description: |
+        One entry per login (device), however many times its refresh token rotated: `id` is a stable identifier, not a token.
+        `current` marks the session of the request. `device` is a coarse description taken from the User-Agent;
+        `ip_hint` is the network (IPv4 /24, IPv6 /48), never the full address and never a geolocation. Tokens and hashes are never returned.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SessionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    delete:
+      tags: [Identity]
+      summary: Close every other session
+      description: |
+        Revokes all the caller's sessions except the current one.
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/sessions/{id}:
+    delete:
+      tags: [Identity]
+      summary: Close one session remotely
+      description: |
+        Revokes the login `id` (from the list). The user row is locked first, so a refresh racing with this call either
+        finishes before (and its successor is revoked too) or fails. Another user's id answers 404 exactly like an unknown id;
+        the current session answers 422 `cannot_revoke_current` (use logout).
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/phone:
+    put:
+      tags: [Identity]
+      summary: Start recovery-phone verification
+      description: |
+        Needs the password. Sends a code by SMS to the new number (E.164). The number is stored encrypted and becomes a recovery destination only after `POST /api/auth/phone/verify`. 503 when no SMS provider is configured.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PhoneRequest'}
+      responses:
+        '202': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/phone/verify:
+    post:
+      tags: [Identity]
+      summary: Confirm the recovery phone
+      description: |
+        Code received by SMS (10 min, 5 attempts).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CodeRequest'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/phone/remove:
+    post:
+      tags: [Identity]
+      summary: Remove the recovery phone
+      description: |
+        Needs the password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordRequest'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/secret-question:
+    put:
+      tags: [Identity]
+      summary: Set the secret question
+      description: |
+        Needs the password. The question comes from a fixed catalogue; the answer is normalized and stored as an Argon2id hash.
+        It is a **complement** of a delivered code in password recovery, never an independent way to recover an account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SecretQuestionRequest'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/secret-question/remove:
+    post:
+      tags: [Identity]
+      summary: Remove the secret question
+      description: |
+        Needs the password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PasswordRequest'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/recovery/methods:
+    get:
+      tags: [Identity]
+      summary: Recovery methods offered by this deployment
+      description: |
+        Public. Depends only on server configuration (a method appears only when its provider is configured), never on an account.
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecoveryMethods'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/recovery/request:
+    post:
+      tags: [Identity]
+      summary: Request a recovery code
+      description: |
+        Public, CSRF protected. `identifier` is the 8-digit institutional number or the institutional e-mail. **The answer is the same
+        whether the account exists, is active or has the method**: a ticket is always returned and the code is delivered (or not) in
+        the background. SMS and CALL only use a phone verified earlier from an authenticated session. Throttled per IP and per account
+        regardless of existence (429). A new request invalidates the previous one.
+      security: []
+      parameters:
+        - {$ref: '#/components/parameters/OriginHeader'}
+        - {$ref: '#/components/parameters/WebClientHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecoveryRequest'}
+      responses:
+        '202':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecoveryTicket'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/recovery/verify:
+    post:
+      tags: [Identity]
+      summary: Verify the recovery code
+      description: |
+        Public, CSRF protected. 8-digit code, single use, 10 min, 5 attempts. Unknown, expired, consumed and wrong all answer 401 `invalid_recovery_code`.
+        Returns a single-use `reset_token` (10 min) and, if the account has a secret question, the question (its answer will be required).
+      security: []
+      parameters:
+        - {$ref: '#/components/parameters/OriginHeader'}
+        - {$ref: '#/components/parameters/WebClientHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecoveryVerifyRequest'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecoveryVerified'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/auth/recovery/reset:
+    post:
+      tags: [Identity]
+      summary: Set a new password with a reset token
+      description: |
+        Public, CSRF protected. Applies the password policy, checks the secret answer when one is configured, consumes every pending recovery of the user,
+        revokes **all** sessions and leaves MFA untouched (the next login still asks for the second factor).
+      security: []
+      parameters:
+        - {$ref: '#/components/parameters/OriginHeader'}
+        - {$ref: '#/components/parameters/WebClientHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecoveryResetRequest'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/admin/users/{id}/mfa:
+    delete:
+      tags: [Identity]
+      summary: Reset a user's MFA
+      description: |
+        **ADMIN only.** Lost authenticator without backup codes: after verifying the person out of band, removes the user's MFA and revokes all their sessions.
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+      responses:
+        '204': {description: Done}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/users:
     get:
       tags: [Identity]
@@ -1827,6 +2243,9 @@ components:
       headers:
         Retry-After: {schema: {type: integer}}
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Unavailable:
+      description: The delivery channel or feature is not configured in this deployment (`channel_unavailable`)
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     CareerList:
       description: Careers
       content:
@@ -1871,6 +2290,127 @@ components:
               limit: {type: integer}
               offset: {type: integer}
   schemas:
+    MfaRequired:
+      type: object
+      required: [mfa_required, challenge_token, challenge_expires_at]
+      properties:
+        mfa_required: {type: boolean, enum: [true]}
+        challenge_token: {type: string, description: Opaque single-use token; redeem it at /api/auth/mfa/verify}
+        challenge_expires_at: {type: string, format: date-time}
+    MfaVerifyRequest:
+      type: object
+      required: [challenge_token, code]
+      properties:
+        challenge_token: {type: string}
+        code: {type: string, description: '6-digit TOTP code or a backup code (xxxx-xxxx-xxxx-xxxx)'}
+    PasswordRequest:
+      type: object
+      required: [password]
+      properties: {password: {type: string}}
+    CodeRequest:
+      type: object
+      required: [code]
+      properties: {code: {type: string}}
+    PasswordCodeRequest:
+      type: object
+      required: [password, code]
+      properties: {password: {type: string}, code: {type: string}}
+    MfaEnrollment:
+      type: object
+      required: [secret, otpauth_uri]
+      properties:
+        secret: {type: string, description: Base32 shared secret for manual entry; shown once}
+        otpauth_uri: {type: string, description: otpauth://totp/... URI for a QR code}
+    BackupCodes:
+      type: object
+      required: [backup_codes]
+      properties: {backup_codes: {type: array, items: {type: string}}}
+    SecurityQuestion:
+      type: object
+      required: [code, text]
+      properties: {code: {type: string}, text: {type: string}}
+    SecuritySummary:
+      type: object
+      required: [mfa, phone, secret_question, recovery_methods, available_questions]
+      properties:
+        mfa:
+          type: object
+          required: [available, enabled, enrollment_pending, required_by_policy, backup_codes_remaining]
+          properties:
+            available: {type: boolean}
+            enabled: {type: boolean}
+            enrollment_pending: {type: boolean}
+            required_by_policy: {type: boolean}
+            backup_codes_remaining: {type: integer}
+        phone:
+          type: object
+          required: [configured, hint, pending]
+          properties: {configured: {type: boolean}, hint: {type: string}, pending: {type: boolean}}
+        secret_question:
+          type: object
+          required: [configured, code]
+          properties: {configured: {type: boolean}, code: {type: string}}
+        recovery_methods: {type: array, items: {type: string, enum: [EMAIL, SMS, CALL]}}
+        available_questions: {type: array, items: {$ref: '#/components/schemas/SecurityQuestion'}}
+    SessionList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required: [id, current, started_at, last_active_at, expires_at, device, ip_hint]
+            properties:
+              id: {type: string, format: uuid}
+              current: {type: boolean}
+              started_at: {type: string, format: date-time}
+              last_active_at: {type: string, format: date-time, description: Last refresh-token rotation (or the login itself)}
+              expires_at: {type: string, format: date-time, description: Absolute end of the login}
+              device:
+                type: object
+                required: [browser, os, kind]
+                properties: {browser: {type: string}, os: {type: string}, kind: {type: string, enum: [desktop, mobile, unknown]}}
+              ip_hint: {type: string}
+    PhoneRequest:
+      type: object
+      required: [password, phone]
+      properties: {password: {type: string}, phone: {type: string, example: '+525512345678'}}
+    SecretQuestionRequest:
+      type: object
+      required: [password, question_code, answer]
+      properties: {password: {type: string}, question_code: {type: string}, answer: {type: string, minLength: 6}}
+    RecoveryMethods:
+      type: object
+      required: [methods]
+      properties: {methods: {type: array, items: {type: string, enum: [EMAIL, SMS, CALL]}}}
+    RecoveryRequest:
+      type: object
+      required: [identifier, method]
+      properties:
+        identifier: {type: string, description: Institutional number or institutional e-mail}
+        method: {type: string, enum: [EMAIL, SMS, CALL]}
+    RecoveryTicket:
+      type: object
+      required: [recovery_id, expires_at]
+      properties: {recovery_id: {type: string, format: uuid}, expires_at: {type: string, format: date-time}}
+    RecoveryVerifyRequest:
+      type: object
+      required: [recovery_id, code]
+      properties: {recovery_id: {type: string}, code: {type: string}}
+    RecoveryVerified:
+      type: object
+      required: [reset_token, expires_at, secret_question]
+      properties:
+        reset_token: {type: string}
+        expires_at: {type: string, format: date-time}
+        secret_question:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/SecurityQuestion'}]
+    RecoveryResetRequest:
+      type: object
+      required: [reset_token, new_password]
+      properties: {reset_token: {type: string}, new_password: {type: string, minLength: 10}, secret_answer: {type: string}}
     Error:
       type: object
       required: [error]

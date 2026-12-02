@@ -26,7 +26,7 @@ func insertUser(t *testing.T, db *database.DB, number string) uuid.UUID {
 	return id
 }
 
-func TestMigrationsCreateAll23Tables(t *testing.T) {
+func TestMigrationsCreateAllTables(t *testing.T) {
 	db := dbtest.New(t)
 	var n int
 	rows, err := db.Q(context.Background()).Query(context.Background(),
@@ -48,7 +48,9 @@ func TestMigrationsCreateAll23Tables(t *testing.T) {
 	want := []string{"users", "roles", "user_roles", "auth_sessions", "careers", "academic_terms", "subjects",
 		"curriculum_subjects", "subject_units", "groups", "enrollments", "teaching_assignments", "schedules",
 		"subject_enrollments", "grades", "attendance_sessions", "attendance_records", "justification_requests",
-		"justification_evidence", "justification_reviews", "tutoring_followups", "alerts", "audit_logs"}
+		"justification_evidence", "justification_reviews", "tutoring_followups", "alerts", "audit_logs",
+		// migration 0014 (documented extensions: MFA, recovery phone, secret question, password recovery)
+		"user_mfa", "mfa_backup_codes", "mfa_challenges", "user_phones", "user_secret_questions", "password_recovery_requests"}
 	if n != len(want) {
 		t.Fatalf("tables = %d, want %d", n, len(want))
 	}

@@ -14,6 +14,9 @@ export CORS_ALLOWED_ORIGINS=""
 # La validación de red NO se desactiva: una petición con otra IP de cliente (X-Forwarded-For) es rechazada (403 network_not_allowed).
 export ALLOWED_NETWORKS="127.0.0.1/32,::1/128"
 export TRUSTED_PROXIES="127.0.0.1/32,::1/128"
+# MFA y recuperación (SOLO desarrollo): clave ficticia de 32 bytes en Base64; los códigos de recuperación se imprimen en el log.
+export DATA_ENCRYPTION_KEY="aW50ZWdyYXRpb24tb25seS1kYXRhLWtleS0wMDAwMDE="
+export RECOVERY_DEV_CONSOLE=true
 export STORAGE_DIR="${STORAGE_DIR:-./tmp/integration-evidence}"
 export MAX_EVIDENCE_MB=10
 export DEMO_PASSWORD="demo-passphrase-2026"

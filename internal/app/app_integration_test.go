@@ -79,7 +79,8 @@ func asWebClient(req *http.Request) {
 }
 
 func isCookieEndpoint(method, path string) bool {
-	return method == "POST" && (path == "/api/auth/login" || path == "/api/auth/refresh" || path == "/api/auth/logout")
+	return method == "POST" && (path == "/api/auth/login" || path == "/api/auth/refresh" || path == "/api/auth/logout" ||
+		path == "/api/auth/mfa/verify" || strings.HasPrefix(path, "/api/auth/recovery/") && path != "/api/auth/recovery/methods")
 }
 
 func (c client) do(method, path, token, body string, hdr ...string) resp {

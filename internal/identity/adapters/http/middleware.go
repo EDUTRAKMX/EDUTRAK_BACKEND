@@ -56,6 +56,10 @@ func authenticate(a Authenticator, allowPending bool, next http.Handler) http.Ha
 			httpx.Error(w, r, errPasswordChangeRequired)
 			return
 		}
+		if p.MFASetupRequired && !allowPending {
+			httpx.Error(w, r, domain.ErrMFASetupRequired)
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	})
 }

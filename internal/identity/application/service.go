@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	auditdomain "github.com/edutrak/backend/internal/audit/domain"
@@ -26,6 +27,26 @@ type Deps struct {
 	Tx        ports.Transactor
 	Limiter   ports.LoginLimiter
 	NewID     func() uuid.UUID
+
+	// Optional capabilities (MFA, recovery). A nil dependency switches the feature off, so existing
+	// deployments and tests that do not wire them keep working unchanged.
+	MFA       ports.MFARepository
+	Box       ports.SecretBox
+	Phones    ports.PhoneRepository
+	Questions ports.SecretQuestionRepository
+	Recovery  ports.RecoveryRepository
+	// Senders maps each recovery method to its delivery adapter. Only configured methods are offered.
+	Senders map[domain.RecoveryMethod]ports.CodeSender
+	// RecoveryLimiter throttles recovery requests (keys "ip:..." use the IP rule, others the account rule).
+	RecoveryLimiter ports.LoginLimiter
+	// MFARequiredRoles forces users holding any of these roles to enrol MFA before using the API.
+	MFARequiredRoles []domain.Role
+	// MFAChallengeTTL is how long the code step may follow the password step. Zero means 5 minutes.
+	MFAChallengeTTL time.Duration
+	// Async runs fire-and-forget work (code delivery). Nil means a goroutine; tests inject a synchronous one.
+	Async func(func())
+	// Logger receives delivery failures (never codes or destinations). Nil discards them.
+	Logger *slog.Logger
 	// RefreshTTL is the inactivity window: how long a refresh token lives if it is not used.
 	RefreshTTL time.Duration
 	// SessionAbsoluteTTL is the hard cap on a whole login, counted from the sign-in. Refreshing never
@@ -86,6 +107,9 @@ type AuthResult struct {
 	// RefreshExpiresAt is when the refresh token stops working: the earlier of the inactivity window
 	// and SessionExpiresAt.
 	RefreshExpiresAt time.Time
+	// MFAChallenge is set INSTEAD of every token when the account has MFA enabled: the password step
+	// succeeded but no session exists yet.
+	MFAChallenge *MFAChallengeResult
 	// SessionExpiresAt is the absolute end of the login; it does not move when the token is rotated.
 	SessionExpiresAt time.Time
 	User             *domain.User
@@ -148,12 +172,21 @@ func (s *Service) attemptLogin(ctx context.Context, in LoginInput) (*AuthResult,
 		return nil, domain.ErrAccountInactive
 	}
 	now := s.Clock.Now()
-	return s.startSession(ctx, user, in.UserAgent, in.IPAddress, now, now.Add(s.SessionAbsoluteTTL))
+	if s.mfaConfigured() {
+		m, err := s.MFA.Get(ctx, user.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load mfa: %w", err)
+		}
+		if m.Enabled() {
+			return s.beginMFAChallenge(ctx, user, now)
+		}
+	}
+	return s.startSession(ctx, user, in.UserAgent, in.IPAddress, now, now.Add(s.SessionAbsoluteTTL), uuid.Nil)
 }
 
 // startSession creates a session that ends no later than absolute. A new login passes now plus the
 // absolute TTL; a rotation passes the predecessor's AbsoluteExpiresAt so the cap never moves.
-func (s *Service) startSession(ctx context.Context, user *domain.User, userAgent, ip string, now, absolute time.Time) (*AuthResult, error) {
+func (s *Service) startSession(ctx context.Context, user *domain.User, userAgent, ip string, now, absolute time.Time, family uuid.UUID) (*AuthResult, error) {
 	expires := now.Add(s.RefreshTTL)
 	if expires.After(absolute) {
 		expires = absolute
@@ -171,6 +204,10 @@ func (s *Service) startSession(ctx context.Context, user *domain.User, userAgent
 		CreatedAt:         now,
 		ExpiresAt:         expires,
 		AbsoluteExpiresAt: absolute,
+	}
+	sess.FamilyID = family
+	if sess.FamilyID == uuid.Nil {
+		sess.FamilyID = sess.ID
 	}
 	if err := s.Sessions.Create(ctx, sess); err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
@@ -214,7 +251,15 @@ func (s *Service) Authenticate(ctx context.Context, accessToken string) (domain.
 	if !user.IsActive {
 		return domain.Principal{}, domain.ErrUnauthenticated
 	}
-	return domain.Principal{UserID: user.ID, SessionID: sess.ID, Roles: user.Roles, MustChangePassword: user.MustChangePassword}, nil
+	p := domain.Principal{UserID: user.ID, SessionID: sess.ID, Roles: user.Roles, MustChangePassword: user.MustChangePassword}
+	if s.mfaConfigured() && s.policyRequiresMFA(user.Roles) {
+		m, err := s.MFA.Get(ctx, user.ID)
+		if err != nil {
+			return domain.Principal{}, fmt.Errorf("load mfa: %w", err)
+		}
+		p.MFASetupRequired = !m.Enabled()
+	}
+	return p, nil
 }
 
 // Refresh rotates the refresh token (the old session is revoked with reason
@@ -279,7 +324,7 @@ func (s *Service) Refresh(ctx context.Context, refreshToken, userAgent, ip strin
 		if !revoked { // lost a race with a concurrent refresh
 			return domain.ErrUnauthenticated
 		}
-		res, err = s.startSession(ctx, user, userAgent, ip, now, sess.AbsoluteExpiresAt)
+		res, err = s.startSession(ctx, user, userAgent, ip, now, sess.AbsoluteExpiresAt, sess.FamilyID)
 		return err
 	})
 	if err != nil {
