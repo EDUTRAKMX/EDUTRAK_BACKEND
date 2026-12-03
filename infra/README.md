@@ -50,6 +50,10 @@ El pipeline la convierte a OpenSSH con `puttygen` y **rechaza** llaves que no se
 | Variable (opcional) | `PROYECTO` | Prefijo de nombres (por defecto `edutrak-p3`) |
 | Variable (opcional) | `TF_STATE_BUCKET` | Bucket S3 del estado (por defecto se crea `<proyecto>-tfstate-<cuenta>-<región>`) |
 | Variable (opcional) | `APP_ADMIN_NUMERO` | Número del primer ADMIN de la API (por defecto `10000001`) |
+| Variable (opcional) | `LETSENCRYPT_EMAIL` | Correo para los avisos de caducidad del certificado HTTPS |
+| Variable (opcional) | `MFA_REQUIRED_ROLES` | Roles obligados a usar MFA en la aplicación (p. ej. `DIRECTOR,ADMIN`); decisión del líder del proyecto |
+| Secret (opcional) | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_TLS` | Recuperación de contraseña por correo. Sin ellos el canal no se ofrece |
+| Secret (opcional) | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` o `TWILIO_MESSAGING_SERVICE_SID`, `TWILIO_AUTH_USER` | Recuperación por SMS y llamada. Sin ellos el canal no se ofrece |
 | Variable (opcional) | `AMI_ID` | AMI fija de Rocky Linux 9 si en tu región no aparece la oficial (cuenta `792107900819`) |
 
 > La llave privada va como **secreto**, no como entrada del workflow: las entradas de `workflow_dispatch` quedan en texto plano para cualquiera que pueda ver la ejecución, y este repositorio es público.
@@ -66,7 +70,9 @@ Permisos que necesita la identidad de AWS: EC2/VPC (instancias, red, grupos de s
 | `nombre_bastion` | `SSHD_Conexion` | Nombre (etiqueta `Name`) de la máquina cliente SSH; su hostname queda `sshd-conexion` |
 | `region` | `us-east-1` | Región de AWS |
 | `tipo_instancia` | `t3.micro` | Tipo de las 5 instancias |
-| `bloquear_aprovisionamiento` | `true` | Al terminar bloquea la cuenta temporal `ansible`; solo quedan los accesos de la guía |
+| `bloquear_aprovisionamiento` | `false` | Al terminar bloquea la cuenta temporal `ansible`; solo quedan los accesos de la guía. Después ya no se puede repetir `aplicar` sin `recrear`: actívalo solo al cerrar el proyecto |
+| `dominio` | — | Dominio público sin `https://` (p. ej. `edutrak.fun`). Obligatorio para `aplicar`/`recrear` |
+| `version_frontend` | commit fijo | Commit exacto de EDUTRAK_FRONTEND que se compila y publica |
 | `redes_asistencia` | vacío (= `ADMIN_CIDRS`) | `ALLOWED_NETWORKS` de la API (red institucional del QR) |
 | `crear_admin_app` | `true` | Crea el primer ADMIN de la API |
 | `borrar_secretos` | `false` | Con `destruir`, borra también contraseñas y semillas TOTP de SSM |
@@ -83,6 +89,18 @@ Qué hace `aplicar`:
 9. Corre las pruebas de la guía (abajo) y, si todo pasa, bloquea la cuenta temporal.
 
 El resumen de la ejecución muestra la IP del bastión, la URL de la aplicación y cómo obtener las credenciales.
+
+## 2.1 Producción: dominio, HTTPS y Angular
+
+1. Crea en tu proveedor de dominio un registro **A** de `@` hacia la **IP pública del balanceador** (aparece en el resumen del pipeline y en EC2).
+2. Ejecuta `aplicar` con `dominio`. El balanceador:
+   - publica el build de producción de Angular (`npm ci && npm run build`, `dist/edutrak/browser`) en `/usr/share/nginx/edutrak/releases/<commit>` y conserva las versiones anteriores para volver atrás;
+   - reenvía `/api/`, `/healthz`, `/readyz` y `/nodo` a Page-1/Page-2 (Round Robin), sin devolver nunca `index.html` para la API;
+   - si el dominio ya apunta a él, obtiene un certificado de **Let's Encrypt** (HTTP-01), activa HTTPS, redirige HTTP→HTTPS, agrega HSTS y deja la renovación automática (`certbot-renew.timer`). Si el DNS aún no apunta, el sitio queda en HTTP y basta con volver a ejecutar `aplicar`.
+3. La API recibe `AUTH_ALLOWED_ORIGINS=https://<dominio>` y `DATA_ENCRYPTION_KEY` (generada una sola vez en SSM, nunca se regenera).
+4. Al ejecutar `aplicar`, el pipeline acepta el acuerdo de suscriptor de Let's Encrypt en nombre del dueño del dominio.
+
+`ALLOWED_NETWORKS` usa `ADMIN_CIDRS` si `redes_asistencia` queda vacío: sirve para pruebas, pero en producción debe ser la IP pública de salida real de la universidad.
 
 ## 3. Credenciales y TOTP
 
@@ -166,7 +184,7 @@ La cuenta temporal `ansible` tiene un bloque `Match` propio (solo llave, sin ter
 | `APP_NAME` para ver el nodo | `/nodo` y cabecera `X-Nodo` en NGINX, sin tocar la configuración de la API |
 | Llaves y huellas aceptadas a mano | `known_hosts` de celery con las huellas Ed25519 reales; llaves con frase de paso y `from="10.106.0.13",restrict` |
 
-**Pendiente (igual que en la guía):** HTTPS en el balanceador requiere un dominio; hoy la entrada web es HTTP en el puerto 80. El tráfico NFS hacia EFS va dentro de la VPC sin TLS (montar con `amazon-efs-utils` lo cifraría).
+**Pendiente:** el tráfico NFS hacia EFS va dentro de la VPC sin TLS (montar con `amazon-efs-utils` lo cifraría). HTTPS queda activo en cuanto el dominio apunta al balanceador (sección 2.1).
 
 ## 7. Operación
 

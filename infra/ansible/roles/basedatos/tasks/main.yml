@@ -175,7 +175,7 @@
     password: "{{ item.password }}"
     role_attr_flags: NOSUPERUSER,NOCREATEDB,NOCREATEROLE,NOREPLICATION,NOBYPASSRLS
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
   loop:
@@ -192,63 +192,63 @@
     encoding: UTF-8
     template: template0
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
 
 - name: Nadie más puede conectarse a la base (REVOKE ALL FROM PUBLIC)
   community.postgresql.postgresql_privs:
-    database: "{{ p3_bd_nombre }}"
+    login_db: "{{ p3_bd_nombre }}"
     type: database
     objs: "{{ p3_bd_nombre }}"
     roles: PUBLIC
     privs: ALL
     state: absent
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
 
 - name: La aplicación puede conectarse
   community.postgresql.postgresql_privs:
-    database: "{{ p3_bd_nombre }}"
+    login_db: "{{ p3_bd_nombre }}"
     type: database
     objs: "{{ p3_bd_nombre }}"
     roles: "{{ p3_bd_usuario_app }}"
     privs: CONNECT
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
 
 - name: Esquema public sin privilegios para PUBLIC
   community.postgresql.postgresql_privs:
-    database: "{{ p3_bd_nombre }}"
+    login_db: "{{ p3_bd_nombre }}"
     type: schema
     objs: public
     roles: PUBLIC
     privs: ALL
     state: absent
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
 
 - name: La aplicación solo usa el esquema (sin CREATE)
   community.postgresql.postgresql_privs:
-    database: "{{ p3_bd_nombre }}"
+    login_db: "{{ p3_bd_nombre }}"
     type: schema
     objs: public
     roles: "{{ p3_bd_usuario_app }}"
     privs: USAGE
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
 
 - name: Tablas futuras creadas por las migraciones - solo DML para la aplicación
   community.postgresql.postgresql_privs:
-    database: "{{ p3_bd_nombre }}"
+    login_db: "{{ p3_bd_nombre }}"
     type: default_privs
     objs: "{{ item.objs }}"
     privs: "{{ item.privs }}"
@@ -256,7 +256,7 @@
     target_roles: "{{ p3_bd_usuario_migrador }}"
     roles: "{{ p3_bd_usuario_app }}"
     login_unix_socket: "{{ p3_pg_socket }}"
-    port: "{{ p3_puerto_bd }}"
+    login_port: "{{ p3_puerto_bd }}"
   become: true
   become_user: postgres
   loop:

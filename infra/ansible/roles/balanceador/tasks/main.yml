@@ -1,20 +1,148 @@
 ---
-# Capítulo 12: upstream Round Robin hacia Page-1 y Page-2 por la red privada.
+# Capítulo 12 + producción: Round Robin hacia Page-1 y Page-2, Angular servido desde
+# el balanceador (una sola copia, misma versión para todos), /api/ hacia la API Go y
+# HTTPS con Let's Encrypt cuando el dominio ya apunta a esta máquina.
 
-- name: balanceador.conf (Round Robin, cap. 12)
-  ansible.builtin.template:
-    src: balanceador.conf.j2
-    dest: /etc/nginx/conf.d/balanceador.conf
+- name: Paquetes del balanceador (certbot viene de EPEL)
+  ansible.builtin.dnf:
+    name:
+      - certbot
+      - tar
+    state: present
+
+# --- Frontend Angular ---------------------------------------------------------------
+- name: Comprobar que el pipeline compiló Angular
+  ansible.builtin.stat:
+    path: "{{ p3_frontend_paquete }}"
+  register: p3_frontend_stat
+  delegate_to: localhost
+  become: false
+  when: p3_frontend_paquete | length > 0
+
+- name: El paquete de Angular debe existir
+  ansible.builtin.assert:
+    that:
+      - p3_frontend_paquete | length > 0
+      - p3_frontend_stat.stat.exists | default(false)
+    fail_msg: "Falta el build de Angular: pasa -e p3_frontend_paquete=<ruta a frontend.tar.gz>."
+    quiet: true
+
+- name: Directorios del frontend y del desafío ACME
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
     owner: root
     group: root
-    mode: "0644"
-  notify: Recargar nginx
+    mode: "0755"
+  loop:
+    - "{{ p3_frontend_raiz }}/releases/{{ p3_frontend_version }}"
+    - "{{ p3_acme_webroot }}"
 
-- name: NGINX activo
+- name: Publicar el build de producción de Angular
+  ansible.builtin.unarchive:
+    src: "{{ p3_frontend_paquete }}"
+    dest: "{{ p3_frontend_raiz }}/releases/{{ p3_frontend_version }}"
+    owner: root
+    group: root
+    creates: "{{ p3_frontend_raiz }}/releases/{{ p3_frontend_version }}/index.html"
+
+- name: Etiquetas SELinux del frontend y del desafío ACME
+  ansible.builtin.command: restorecon -RF {{ p3_frontend_raiz }} {{ p3_acme_webroot }}
+  changed_when: false
+
+# La versión anterior se conserva en releases/ para volver atrás cambiando el enlace.
+- name: Versión activa del frontend
+  ansible.builtin.file:
+    src: "{{ p3_frontend_raiz }}/releases/{{ p3_frontend_version }}"
+    dest: "{{ p3_frontend_raiz }}/actual"
+    state: link
+    force: true
+
+# --- NGINX (primero HTTP; HTTPS en cuanto exista el certificado) ---------------------
+- name: ¿Ya existe el certificado del dominio?
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ p3_dominio }}/fullchain.pem"
+  register: p3_cert_inicial
+
+- name: Estado de TLS
+  ansible.builtin.set_fact:
+    p3_tls_activo: "{{ p3_cert_inicial.stat.exists }}"
+
+- name: Configuración de NGINX del balanceador
+  ansible.builtin.include_tasks: nginx.yml
+
+- name: IP pública a la que apunta el dominio (DNS)
+  ansible.builtin.command: getent ahostsv4 {{ p3_dominio }}
+  register: p3_dns
+  changed_when: false
+  failed_when: false
+
+- name: ¿El dominio apunta a este balanceador?
+  ansible.builtin.set_fact:
+    p3_dns_ips: "{{ p3_dns.stdout_lines | map('split') | map('first') | unique | list }}"
+    p3_dns_ok: "{{ p3_ip_publica in (p3_dns.stdout_lines | map('split') | map('first') | list) }}"
+
+- name: Aviso - el dominio todavía no apunta a este balanceador
+  ansible.builtin.debug:
+    msg: >-
+      {{ p3_dominio }} resuelve a {{ p3_dns_ips | default([]) }} y la IP pública del balanceador es
+      {{ p3_ip_publica }}. Crea el registro DNS tipo A y vuelve a ejecutar 'aplicar' para obtener el
+      certificado. Mientras tanto el sitio responde solo por HTTP y el inicio de sesión no funcionará.
+  when:
+    - not p3_tls_activo | bool
+    - not p3_dns_ok | bool
+
+- name: Obtener el certificado de Let's Encrypt (HTTP-01)
+  ansible.builtin.command: >-
+    certbot certonly --webroot -w {{ p3_acme_webroot }} -d {{ p3_dominio }}
+    --non-interactive --agree-tos --keep-until-expiring
+    {{ ('-m ' ~ p3_letsencrypt_email) if p3_letsencrypt_email | length > 0 else '--register-unsafely-without-email' }}
+  register: p3_certbot
+  changed_when: p3_certbot.rc == 0
+  failed_when: false
+  when:
+    - not p3_tls_activo | bool
+    - p3_dns_ok | bool
+
+- name: Aviso - certbot no pudo obtener el certificado
+  ansible.builtin.debug:
+    msg: "{{ (p3_certbot.stderr | default('')).splitlines()[-8:] }}"
+  when:
+    - p3_certbot is defined
+    - p3_certbot.rc | default(0) != 0
+
+- name: ¿Existe ahora el certificado?
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ p3_dominio }}/fullchain.pem"
+  register: p3_cert_final
+
+- name: Activar HTTPS en NGINX
+  when:
+    - p3_cert_final.stat.exists
+    - not p3_tls_activo | bool
+  block:
+    - name: Estado de TLS (certificado obtenido)
+      ansible.builtin.set_fact:
+        p3_tls_activo: true
+
+    - name: Configuración de NGINX con HTTPS
+      ansible.builtin.include_tasks: nginx.yml
+
+- name: Recargar NGINX al renovar el certificado
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/renewal-hooks/deploy/recargar-nginx.sh
+    content: |
+      #!/bin/bash
+      # Gestionado por Ansible (Practica 3): recarga NGINX tras renovar el certificado.
+      /usr/sbin/nginx -t && /usr/bin/systemctl reload nginx
+    owner: root
+    group: root
+    mode: "0755"
+  when: p3_tls_activo | bool
+
+- name: Renovación automática del certificado (certbot-renew.timer)
   ansible.builtin.systemd_service:
-    name: nginx
+    name: certbot-renew.timer
     enabled: true
     state: started
-
-- name: Aplicar configuración de NGINX
-  ansible.builtin.meta: flush_handlers
+  when: p3_tls_activo | bool

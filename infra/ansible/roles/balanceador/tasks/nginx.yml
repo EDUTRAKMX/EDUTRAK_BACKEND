@@ -1,0 +1,42 @@
+---
+- name: Directorio de fragmentos de NGINX de la práctica
+  ansible.builtin.file:
+    path: /etc/nginx/p3
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Fragmentos (cabeceras de seguridad y proxy hacia la API)
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/nginx/p3/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - cabeceras.conf
+    - proxy_api.conf
+  notify: Recargar nginx
+
+- name: balanceador.conf (Angular + /api/ con Round Robin)
+  ansible.builtin.template:
+    src: balanceador.conf.j2
+    dest: /etc/nginx/conf.d/balanceador.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Recargar nginx
+
+- name: Validar la configuración completa (nginx -t)
+  ansible.builtin.command: nginx -t
+  changed_when: false
+
+- name: NGINX activo
+  ansible.builtin.systemd_service:
+    name: nginx
+    enabled: true
+    state: started
+
+- name: Aplicar configuración de NGINX
+  ansible.builtin.meta: flush_handlers

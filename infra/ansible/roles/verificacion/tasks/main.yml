@@ -94,9 +94,11 @@
         that: p3_llaves_privadas.files | map(attribute='mode') | unique | list == ['0600']
         quiet: true
 
-# --- Balanceador (cap. 12 y 20) ------------------------------------------------------
-- name: Balanceador - Round Robin y aislamiento de la base de datos
+# --- Balanceador (cap. 12 y 20 + producción) --------------------------------------------
+- name: Balanceador - Round Robin, Angular, API y aislamiento de la base de datos
   when: inventory_hostname in groups['balanceadores']
+  vars:
+    p3_lb_local: "{{ 'https' if p3_tls_activo | default(false) | bool else 'http' }}://127.0.0.1"
   block:
     - name: Cada Page responde al balanceador por la red privada
       ansible.builtin.uri:
@@ -107,7 +109,10 @@
 
     - name: Diez peticiones al balanceador
       ansible.builtin.uri:
-        url: http://127.0.0.1/nodo
+        url: "{{ p3_lb_local }}/nodo"
+        headers:
+          Host: "{{ p3_dominio }}"
+        validate_certs: false
         return_content: true
       register: p3_rr
       loop: "{{ range(10) | list }}"
@@ -120,11 +125,44 @@
 
     - name: Cadena completa balanceador -> NGINX del Page -> API (/healthz)
       ansible.builtin.uri:
-        url: http://127.0.0.1/healthz
+        url: "{{ p3_lb_local }}/healthz"
+        headers:
+          Host: "{{ p3_dominio }}"
+        validate_certs: false
         return_content: true
       register: p3_cadena
       loop: "{{ range(groups['web'] | length) | list }}"
       failed_when: p3_cadena.status != 200 or p3_cadena.json.status | default('') != 'ok'
+
+    - name: Angular responde en una ruta interna (recarga directa de /seguridad)
+      ansible.builtin.uri:
+        url: "{{ p3_lb_local }}/seguridad"
+        headers:
+          Host: "{{ p3_dominio }}"
+        validate_certs: false
+        return_content: true
+      register: p3_spa
+      failed_when: p3_spa.status != 200 or '<base href' not in p3_spa.content
+
+    - name: Una ruta inexistente de la API responde la API, no index.html
+      ansible.builtin.uri:
+        url: "{{ p3_lb_local }}/api/ruta-inexistente-p3"
+        headers:
+          Host: "{{ p3_dominio }}"
+        validate_certs: false
+        return_content: true
+        status_code: [401, 403, 404, 405]
+      register: p3_api404
+      failed_when: "'<base href' in (p3_api404.content | default(''))"
+
+    - name: index.html sin caché
+      ansible.builtin.uri:
+        url: "{{ p3_lb_local }}/index.html"
+        headers:
+          Host: "{{ p3_dominio }}"
+        validate_certs: false
+      register: p3_index
+      failed_when: "'no-cache' not in (p3_index.cache_control | default(''))"
 
     - name: Desde el balanceador la base de datos NO es alcanzable (cap. 20)
       ansible.builtin.wait_for:
@@ -177,16 +215,30 @@
 
     - name: TLS activo y cuenta de la aplicación sin privilegios de esquema
       community.postgresql.postgresql_query:
-        db: edutrak
+        login_db: edutrak
         query: >-
           SELECT current_setting('ssl') AS ssl,
                  (SELECT rolsuper FROM pg_roles WHERE rolname = 'edutrak_app') AS app_super,
                  has_schema_privilege('edutrak_app', 'public', 'CREATE') AS app_create
         login_unix_socket: /run/postgresql
-        port: "{{ p3_puerto_bd }}"
+        login_port: "{{ p3_puerto_bd }}"
       become: true
       become_user: postgres
       register: p3_pg
+
+    - name: Migraciones aplicadas
+      community.postgresql.postgresql_query:
+        login_db: edutrak
+        query: SELECT count(*) AS total, max(version) AS ultima FROM schema_migrations
+        login_unix_socket: /run/postgresql
+        login_port: "{{ p3_puerto_bd }}"
+      become: true
+      become_user: postgres
+      register: p3_migraciones_bd
+
+    - name: Versión del esquema
+      ansible.builtin.debug:
+        msg: "Migraciones aplicadas: {{ p3_migraciones_bd.query_result[0].total }} (última: {{ p3_migraciones_bd.query_result[0].ultima }})"
 
     - name: Resultado esperado (ssl=on, sin superusuario, sin CREATE)
       ansible.builtin.assert:
