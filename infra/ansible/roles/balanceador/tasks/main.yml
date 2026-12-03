@@ -146,3 +146,46 @@
     enabled: true
     state: started
   when: p3_tls_activo | bool
+
+# Un "reload" de NGINX es asíncrono: si el proceso maestro no logra abrir el puerto
+# nuevo (443) el error solo queda en su log. Se comprueba y, si hace falta, se reinicia.
+- name: Comprobar que NGINX escucha en HTTPS
+  when: p3_tls_activo | bool
+  block:
+    - name: ¿NGINX ya escucha en el puerto 443?
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 443
+        timeout: 10
+      register: p3_https_escucha
+      failed_when: false
+
+    - name: Reiniciar NGINX para abrir el puerto 443
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: restarted
+      when: p3_https_escucha.failed | default(false) or p3_https_escucha.state | default('') != 'started'
+
+    - name: NGINX escucha en el puerto 443
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 443
+        timeout: 30
+
+  rescue:
+    - name: Diagnóstico de NGINX
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "== systemctl status nginx =="; systemctl --no-pager status nginx | tail -n 15
+        echo "== error.log =="; tail -n 30 /var/log/nginx/error.log
+        echo "== SELinux (AVC recientes) =="; ausearch -m AVC -ts recent 2>/dev/null | tail -n 20 || true
+        echo "== puertos =="; ss -ltnp | grep nginx || true
+      args:
+        executable: /bin/bash
+      register: p3_diag_nginx
+      changed_when: false
+      failed_when: false
+
+    - name: Detener con el diagnóstico de NGINX
+      ansible.builtin.fail:
+        msg: "{{ p3_diag_nginx.stdout_lines }}"
