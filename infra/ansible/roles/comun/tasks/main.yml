@@ -252,4 +252,3 @@
     masked: true
   loop: "{{ p3_unidades_innecesarias }}"
   when: p3_unidades.stdout is search('(?m)^' ~ (item | regex_escape) ~ '\s')
-  
