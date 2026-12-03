@@ -26,6 +26,7 @@ type Service interface {
 	ResetPassword(ctx context.Context, p domain.Principal, targetID uuid.UUID, temporary string) error
 	CreateUser(ctx context.Context, p domain.Principal, in application.CreateUserInput) (*domain.User, error)
 	ListDirectory(ctx context.Context, p domain.Principal, f domain.DirectoryFilter) ([]domain.DirectoryEntry, int, error)
+	SecurityService
 }
 
 // WebConfig is the browser-facing part of the authentication transport.
@@ -67,6 +68,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/auth/login", h.csrf(h.login))
 	mux.Handle("POST /api/auth/refresh", h.csrf(h.refresh))
 	mux.Handle("POST /api/auth/logout", h.csrf(h.logout))
+	h.registerSecurity(mux)
 	mux.Handle("GET /api/auth/me", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.me)))
 	mux.Handle("PATCH /api/auth/password", AuthenticateAllowingPasswordChange(h.svc, http.HandlerFunc(h.changePassword)))
 
@@ -138,6 +140,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		httpx.Error(w, r, err)
+		return
+	}
+	if res.MFAChallenge != nil {
+		// Password accepted, second factor pending: no token, no cookie, no session yet.
+		httpx.JSON(w, http.StatusOK, mfaRequiredDTO{true, res.MFAChallenge.Token, res.MFAChallenge.ExpiresAt})
 		return
 	}
 	h.respondAuth(w, res)

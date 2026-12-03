@@ -32,9 +32,17 @@ on:
         type: string
         default: t3.micro
       bloquear_aprovisionamiento:
-        description: "Al terminar, bloquear la cuenta temporal de Ansible (solo quedan llave + contraseña + TOTP)"
+        description: "Al terminar, bloquear la cuenta temporal de Ansible (después ya no se puede volver a ejecutar 'aplicar' sin 'recrear'). Actívalo solo al cerrar el proyecto"
         type: boolean
-        default: true
+        default: false
+      dominio:
+        description: "Dominio público de EDUTRAK sin https:// (ej. edutrak.midominio.com). Obligatorio para aplicar/recrear"
+        type: string
+        default: ""
+      version_frontend:
+        description: "Commit (o etiqueta) exacto de EDUTRAKMX/EDUTRAK_FRONTEND que se publica"
+        type: string
+        default: 484bdd1d0d329aadc0bfe9a07ccbd38f968fdae3
       redes_asistencia:
         description: "ALLOWED_NETWORKS de la API (CIDR de la red institucional). Vacío = ADMIN_CIDRS"
         type: string
@@ -132,8 +140,13 @@ jobs:
           REGION: ${{ inputs.region }}
           TIPO: ${{ inputs.tipo_instancia }}
           REDES: ${{ inputs.redes_asistencia }}
+          DOMINIO: ${{ inputs.dominio }}
+          ACCION_IN: ${{ inputs.accion }}
         run: |
           set -euo pipefail
+          if [[ $ACCION_IN == aplicar || $ACCION_IN == recrear ]]; then
+            [[ $DOMINIO =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || { echo "::error::dominio es obligatorio para aplicar/recrear (minúsculas, sin https:// ni barra final)"; exit 1; }
+          fi
           [[ $NOMBRE =~ ^[A-Za-z][A-Za-z0-9_.-]{0,62}$ ]] || { echo "::error::nombre_bastion inválido"; exit 1; }
           [[ $REGION =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || { echo "::error::región inválida"; exit 1; }
           [[ $TIPO =~ ^[a-z][a-z0-9]*\.[a-z0-9]+$ ]] || { echo "::error::tipo de instancia inválido"; exit 1; }
@@ -307,6 +320,38 @@ jobs:
           done
           ls -l "$RUNNER_TEMP/edutrak"
 
+      - name: Código del frontend (versión exacta)
+        if: inputs.accion == 'aplicar' || inputs.accion == 'recrear'
+        uses: actions/checkout@v7
+        with:
+          repository: EDUTRAKMX/EDUTRAK_FRONTEND
+          ref: ${{ inputs.version_frontend }}
+          path: frontend-src
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        if: inputs.accion == 'aplicar' || inputs.accion == 'recrear'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend-src/package-lock.json
+
+      - name: Compilar Angular (configuración de producción)
+        if: inputs.accion == 'aplicar' || inputs.accion == 'recrear'
+        working-directory: frontend-src
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+          salida=dist/edutrak/browser
+          test -f "$salida/index.html"
+          # El build de producción no debe traer el modo demo ni autenticación simulada.
+          if grep -q -E 'demoMode:!0|mockAuth:!0' "$salida"/main-*.js; then
+            echo "::error::El build trae modo demo o mockAuth activos"; exit 1
+          fi
+          tar -C "$salida" -czf "$RUNNER_TEMP/frontend.tar.gz" .
+          echo "FRONTEND_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
       - name: Abrir el SSH del bastión SOLO para este runner
         if: inputs.accion == 'aplicar' || inputs.accion == 'recrear'
         run: |
@@ -362,8 +407,23 @@ jobs:
           BLOQUEAR: ${{ inputs.bloquear_aprovisionamiento }}
           CREAR_ADMIN: ${{ inputs.crear_admin_app }}
           REDES: ${{ inputs.redes_asistencia }}
+          DOMINIO: ${{ inputs.dominio }}
           ADMIN_CIDRS: ${{ secrets.ADMIN_CIDRS }}
           ADMIN_NUMERO: ${{ vars.APP_ADMIN_NUMERO || '10000001' }}
+          LETSENCRYPT_EMAIL: ${{ vars.LETSENCRYPT_EMAIL }}
+          # Opcionales: si no existen, ese canal de recuperación queda desactivado.
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TLS: ${{ secrets.SMTP_TLS }}
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_USER: ${{ secrets.TWILIO_AUTH_USER }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_FROM: ${{ secrets.TWILIO_FROM }}
+          TWILIO_MESSAGING_SERVICE_SID: ${{ secrets.TWILIO_MESSAGING_SERVICE_SID }}
+          MFA_REQUIRED_ROLES: ${{ vars.MFA_REQUIRED_ROLES }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -379,6 +439,17 @@ jobs:
               "p3_app_redes_asistencia": ",".join(c.strip() for c in redes.split(",") if c.strip()),
               "p3_app_crear_admin": os.environ["CREAR_ADMIN"] == "true",
               "p3_app_admin_numero": os.environ["ADMIN_NUMERO"],
+              "p3_dominio": os.environ["DOMINIO"],
+              "p3_frontend_paquete": f"{t}/frontend.tar.gz",
+              "p3_frontend_version": os.environ["FRONTEND_SHA"][:12],
+              "p3_letsencrypt_email": os.environ.get("LETSENCRYPT_EMAIL", ""),
+              "p3_app_entorno_extra": {
+                  k: os.environ[k]
+                  for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_TLS",
+                            "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_USER", "TWILIO_AUTH_TOKEN", "TWILIO_FROM",
+                            "TWILIO_MESSAGING_SERVICE_SID", "MFA_REQUIRED_ROLES")
+                  if os.environ.get(k, "").strip()
+              },
           }
           fd = os.open(f"{t}/despliegue.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
           with os.fdopen(fd, "w") as f:
@@ -399,8 +470,10 @@ jobs:
         if: success() && (inputs.accion == 'aplicar' || inputs.accion == 'recrear')
         env:
           BLOQUEAR: ${{ inputs.bloquear_aprovisionamiento }}
+          DOMINIO: ${{ inputs.dominio }}
         run: |
           s="$RUNNER_TEMP/salidas.json"
+          https=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$DOMINIO/healthz" || true)
           {
             echo "## Infraestructura lista"
             echo ""
@@ -411,7 +484,10 @@ jobs:
             echo "**PuTTY:** Host \`$(jq -r .bastion_ip_publica.value "$s")\`, Port \`$(jq -r .bastion_puerto_ssh.value "$s")\`, usuario \`coriander\`, tu .ppk en *Connection > SSH > Auth > Credentials*."
             echo "Te pedirá *Password* y *Verification code* (TOTP)."
             echo ""
-            echo "**Aplicación:** $(jq -r .url_aplicacion.value "$s") (prueba \`/nodo\` y \`/healthz\`)"
+            echo "**Aplicación:** https://$DOMINIO/ (HTTPS /healthz respondió: \`${https:-sin respuesta}\`; si no es 200, revisa el registro DNS A y vuelve a ejecutar 'aplicar')"
+            echo ""
+            echo "**Versiones desplegadas:** backend \`$GITHUB_SHA\` · frontend \`$FRONTEND_SHA\`"
+            echo "IP pública del balanceador (registro DNS A de $DOMINIO): \`$(jq -r .balanceador_ip_publica.value "$s")\`"
             echo ""
             echo "**Contraseñas y TOTP:** \`python3 infra/scripts/secretos_lab.py mostrar --proyecto $PROYECTO --region $AWS_REGION --qr\`"
             echo "o en la consola de AWS: Systems Manager > Parameter Store > \`/$PROYECTO/\`."
@@ -421,4 +497,4 @@ jobs:
 
       - name: Borrar llaves y secretos del runner
         if: always()
-        run: rm -rf "$RUNNER_TEMP/llave" "$RUNNER_TEMP/secretos.json" "$RUNNER_TEMP/despliegue.json" infra/ansible/inventario/hosts.yml infra/ansible/inventario/ssh_config infra/ansible/inventario/known_hosts
+        run: rm -rf "$RUNNER_TEMP/llave" "$RUNNER_TEMP/secretos.json" "$RUNNER_TEMP/despliegue.json" "$RUNNER_TEMP/frontend.tar.gz" infra/ansible/inventario/hosts.yml infra/ansible/inventario/ssh_config infra/ansible/inventario/known_hosts

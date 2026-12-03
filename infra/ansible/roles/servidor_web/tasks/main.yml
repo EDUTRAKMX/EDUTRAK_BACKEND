@@ -24,6 +24,14 @@
     fail_msg: "Define p3_app_redes_asistencia (CIDR de la red institucional); la API no arranca sin ella."
     quiet: true
 
+- name: Producción exige el dominio público (AUTH_ALLOWED_ORIGINS) y la clave de cifrado
+  ansible.builtin.assert:
+    that:
+      - p3_dominio is match('^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$')
+      - p3_secretos.app_data_encryption_key is defined
+    fail_msg: "Define la entrada 'dominio' del workflow (ej. edutrak.midominio.com) y vuelve a ejecutar secretos_lab.py asegurar."
+    quiet: true
+
 - name: Paquetes
   ansible.builtin.dnf:
     name:

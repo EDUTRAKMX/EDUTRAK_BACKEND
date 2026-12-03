@@ -74,7 +74,7 @@
   ansible.builtin.copy:
     dest: /etc/security/pwhistory.conf
     content: |
-      # {{ ansible_managed }}
+      # Gestionado por Ansible (Practica 3); los cambios manuales se pierden
       remember = 5
       retry = 3
       enforce_for_root
@@ -112,7 +112,7 @@
     dest: /etc/pam.d/remote
     content: |
       #%PAM-1.0
-      # {{ ansible_managed }}
+      # Gestionado por Ansible (Practica 3); los cambios manuales se pierden
       # No hay telnet ni rlogin en este laboratorio: cualquier uso se niega y se registra.
       auth       required     pam_warn.so
       auth       required     pam_deny.so
@@ -128,7 +128,7 @@
     dest: "/etc/pam.d/{{ item }}"
     content: |
       #%PAM-1.0
-      # {{ ansible_managed }}
+      # Gestionado por Ansible (Practica 3); los cambios manuales se pierden
       auth       sufficient   pam_rootok.so
       auth       required     pam_warn.so
       auth       required     pam_deny.so

@@ -1,40 +1,105 @@
 # {{ ansible_managed }}
-# Guía, cap. 12. Round Robin es el comportamiento por defecto con pesos iguales.
+# Guía, cap. 12 + producción. Round Robin es el comportamiento por defecto con pesos iguales.
 upstream servidores_web {
+    # Estado compartido entre procesos de NGINX: el Round Robin alterna de verdad.
+    zone servidores_web 64k;
 {% for h in groups['web'] %}
     server {{ hostvars[h]['p3_ip'] }}:80 max_fails=3 fail_timeout=10s;
 {% endfor %}
     keepalive 16;
 }
+{% if p3_tls_activo | bool %}
 
+# HTTP: solo el desafío de Let's Encrypt y la redirección a HTTPS.
 server {
     listen 0.0.0.0:80 default_server;
+    server_name _;
+    server_tokens off;
+    access_log /var/log/nginx/balanceador_access.log principal;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root {{ p3_acme_webroot }};
+        default_type text/plain;
+    }
+
+    location / {
+        return 301 https://{{ p3_dominio }}$request_uri;
+    }
+}
+{% endif %}
+
+server {
+{% if p3_tls_activo | bool %}
+    listen 0.0.0.0:443 ssl http2 default_server;
+    ssl_certificate     /etc/letsencrypt/live/{{ p3_dominio }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ p3_dominio }}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:P3SSL:10m;
+    ssl_session_tickets off;
+{% else %}
+    # Sin certificado todavía: el sitio responde por HTTP (el login NO funciona sin HTTPS).
+    listen 0.0.0.0:80 default_server;
+{% endif %}
     server_name _;
     server_tokens off;
 
     access_log /var/log/nginx/balanceador_access.log principal;
     error_log  /var/log/nginx/balanceador_error.log;
 
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header X-Frame-Options "DENY" always;
-    add_header Referrer-Policy "no-referrer" always;
-    # Evidencia del balanceo (cap. 12). Retirar en producción real si no se quiere
-    # revelar la topología.
-    add_header X-Upstream-Server $upstream_addr always;
+    # Angular (build de producción, versión {{ p3_frontend_version }}).
+    root {{ p3_frontend_raiz }}/actual;
+    index index.html;
+{% if not p3_tls_activo | bool %}
 
+    location ^~ /.well-known/acme-challenge/ {
+        root {{ p3_acme_webroot }};
+        default_type text/plain;
+    }
+{% endif %}
+
+    # API Go: nunca se responde con index.html (los errores de la API llegan tal cual).
+    location /api/ {
+        include /etc/nginx/p3/proxy_api.conf;
+        include /etc/nginx/p3/cabeceras.conf;
+    }
+
+    location = /healthz {
+        include /etc/nginx/p3/proxy_api.conf;
+        include /etc/nginx/p3/cabeceras.conf;
+    }
+
+    location = /readyz {
+        include /etc/nginx/p3/proxy_api.conf;
+        include /etc/nginx/p3/cabeceras.conf;
+    }
+
+    # Evidencia del balanceo: responde el nombre del Page que atendió.
+    location = /nodo {
+        include /etc/nginx/p3/proxy_api.conf;
+        include /etc/nginx/p3/cabeceras.conf;
+    }
+
+    # Archivos de Angular con hash en el nombre: caché de un año.
+    location ~* "^/(?:chunk|main|polyfills|styles)-[A-Za-z0-9_-]+\.(?:js|css)$" {
+        include /etc/nginx/p3/cabeceras.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+
+    # index.html nunca se guarda en caché (siempre la versión publicada).
+    location = /index.html {
+        include /etc/nginx/p3/cabeceras.conf;
+        add_header Cache-Control "no-cache" always;
+    }
+
+    # Rutas de Angular (/seguridad, /recuperar-contrasena, /alumno/seguridad, ...):
+    # recarga directa del navegador -> index.html.
     location / {
-        proxy_pass http://servidores_web;
-        proxy_bind {{ p3_ip }};
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        # Se reemplaza (no se agrega): el cliente no puede inyectar IP falsas.
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 5s;
-        proxy_send_timeout 30s;
-        proxy_read_timeout 30s;
-        proxy_next_upstream error timeout http_502 http_503 http_504;
+        include /etc/nginx/p3/cabeceras.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri $uri/ /index.html;
     }
 }

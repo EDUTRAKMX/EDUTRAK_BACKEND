@@ -11,6 +11,9 @@ p3_usuario_aprovisionamiento: "{{ ansible_user | default('ansible') }}"
 # accesos de la guía con llave + contraseña + TOTP). El pipeline lo controla.
 p3_bloquear_aprovisionamiento: false
 
+# Dominio público (sin https://); lo pasa el pipeline desde la entrada "dominio".
+p3_dominio: ""
+
 p3_zona_horaria: America/Mexico_City
 p3_actualizar_paquetes: true
 p3_respaldos: /root/respaldos-practica-3

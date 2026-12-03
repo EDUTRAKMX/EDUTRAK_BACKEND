@@ -18,6 +18,8 @@ func validEnv() map[string]string {
 		"JWT_SECRET":   "k3Zp9Qv1Lm8Xt4Rw7Yb2Nc6Hd5Gf0Ja!", // fictitious but not a placeholder
 		// Required in production (the public https origin of the web app); harmless elsewhere.
 		"AUTH_ALLOWED_ORIGINS": "https://app.example.edu",
+		// Fictitious 32-byte key (Base64), required in production.
+		"DATA_ENCRYPTION_KEY": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
 	}
 }
 

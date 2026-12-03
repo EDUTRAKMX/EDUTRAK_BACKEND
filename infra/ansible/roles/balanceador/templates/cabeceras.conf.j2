@@ -1,0 +1,13 @@
+# {{ ansible_managed }}
+# Cabeceras de seguridad. NGINX no hereda add_header dentro de un "location" que
+# declara los suyos, por eso cada location incluye este archivo.
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "DENY" always;
+add_header Referrer-Policy "no-referrer" always;
+# La cámara (QR) solo para este mismo origen.
+add_header Permissions-Policy "camera=(self), microphone=(), geolocation=()" always;
+# Evidencia del balanceo (cap. 12): qué Page atendió la solicitud.
+add_header X-Upstream-Server $upstream_addr always;
+{% if p3_tls_activo | bool %}
+add_header Strict-Transport-Security "max-age={{ p3_hsts_max_age }}" always;
+{% endif %}

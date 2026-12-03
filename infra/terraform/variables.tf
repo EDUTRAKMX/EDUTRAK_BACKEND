@@ -69,6 +69,12 @@ variable "cidrs_web" {
   }
 }
 
+variable "puertos_smtp_salida" {
+  description = "Puertos de salida de los Pages hacia el proveedor SMTP de recuperación de contraseñas (587 STARTTLS, 465 TLS)."
+  type        = list(number)
+  default     = [587, 465]
+}
+
 variable "tipo_instancia" {
   description = "Tipo de instancia por defecto para las 5 máquinas."
   type        = string
