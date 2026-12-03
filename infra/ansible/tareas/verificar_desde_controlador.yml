@@ -26,3 +26,20 @@
   loop:
     - "{{ hostvars[groups['bastion'][0]]['p3_usuario_sudoer_bastion'] }}"
     - root
+
+- name: Desde Internet - HTTPS con certificado válido
+  when: hostvars[groups['balanceadores'][0]]['p3_tls_activo'] | default(false) | bool
+  block:
+    - name: https://<dominio>/healthz con validación de certificado
+      ansible.builtin.uri:
+        url: "https://{{ p3_dominio }}/healthz"
+        validate_certs: true
+        return_content: true
+      register: p3_https
+      failed_when: p3_https.status != 200 or p3_https.json.status | default('') != 'ok'
+
+    - name: HTTP redirige a HTTPS
+      ansible.builtin.uri:
+        url: "http://{{ p3_dominio }}/"
+        follow_redirects: none
+        status_code: 301

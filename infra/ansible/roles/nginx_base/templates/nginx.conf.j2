@@ -22,8 +22,8 @@ http {
     types_hash_max_size 4096;
 
     server_tokens off;
-    # La API acepta evidencias de hasta 10 MB.
-    client_max_body_size  12m;
+    # La API acepta hasta 5 evidencias de 10 MiB por solicitud (multipart ~51 MiB).
+    client_max_body_size  52m;
     client_body_timeout   15s;
     client_header_timeout 15s;
     send_timeout          30s;

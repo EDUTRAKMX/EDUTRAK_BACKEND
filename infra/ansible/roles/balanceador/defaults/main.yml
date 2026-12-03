@@ -1,0 +1,12 @@
+---
+# Dominio público (sin https://). Lo pasa el pipeline desde la entrada "dominio".
+p3_dominio: ""
+# Paquete .tar.gz con el build de producción de Angular (dist/edutrak/browser).
+p3_frontend_paquete: ""
+p3_frontend_version: "local"
+p3_frontend_raiz: /usr/share/nginx/edutrak
+# Let's Encrypt (HTTP-01). Sin correo, la cuenta ACME se registra sin avisos de caducidad.
+p3_letsencrypt_email: ""
+p3_acme_webroot: /var/www/certbot
+# HSTS empieza en 1 día; súbelo a 31536000 cuando HTTPS esté validado.
+p3_hsts_max_age: 86400

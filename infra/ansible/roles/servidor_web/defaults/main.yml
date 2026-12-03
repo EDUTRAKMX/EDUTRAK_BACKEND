@@ -41,5 +41,9 @@ p3_app_entorno_comun:
 # TLS verificado contra la CA de la base de datos (sslmode=verify-full).
 p3_app_bd_destino: "{{ p3_ip_bd }}:{{ p3_puerto_bd }}/{{ p3_bd_nombre }}"
 p3_app_bd_tls: "sslmode=verify-full&sslrootcert={{ p3_app_config }}/bd-ca.crt"
+# Variables opcionales (SMTP_*, TWILIO_*, MFA_REQUIRED_ROLES...). Las pasa el pipeline solo
+# si existen los secretos/variables correspondientes; sin ellas esos canales quedan desactivados.
+p3_app_entorno_extra: {}
+
 p3_app_url_bd: "postgres://{{ p3_bd_usuario_app }}:{{ p3_secretos.bd_app_password }}@{{ p3_app_bd_destino }}?{{ p3_app_bd_tls }}"
 p3_app_url_bd_migrador: "postgres://{{ p3_bd_usuario_migrador }}:{{ p3_secretos.bd_migrador_password }}@{{ p3_app_bd_destino }}?{{ p3_app_bd_tls }}"

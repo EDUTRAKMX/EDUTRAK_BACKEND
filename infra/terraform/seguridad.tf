@@ -41,6 +41,14 @@ locals {
       origen_sg = null
       desc      = "HTTP de clientes web autorizados"
     }],
+    [for c in var.cidrs_web : {
+      clave     = "balanceador-https-${c}"
+      sg        = "balanceador"
+      puerto    = 443
+      cidr      = c
+      origen_sg = null
+      desc      = "HTTPS de clientes web autorizados"
+    }],
     [{
       clave     = "balanceador-ssh"
       sg        = "balanceador"
@@ -125,6 +133,14 @@ locals {
       cidr       = null
       destino_sg = "web"
       desc       = "Round Robin hacia los Pages"
+    }],
+    [for p in var.puertos_smtp_salida : {
+      clave      = "web-smtp-${p}"
+      sg         = "web"
+      puerto     = p
+      cidr       = "0.0.0.0/0"
+      destino_sg = null
+      desc       = "SMTP de recuperacion de contrasenas"
     }],
     [{
       clave      = "web-sql-bd"
